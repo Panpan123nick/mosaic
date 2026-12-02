@@ -9,7 +9,7 @@ Plain HTML/CSS/JS, no build step. Files: `index.html`, `style.css`, `app.js`,
 
 ## Run locally
     python3 serve.py
-Open http://localhost:8000. The microphone only works over HTTPS (or localhost),
+Live: https://panpan123nick.github.io/mosaic/ — open http://localhost:8000 for local edits. The microphone only works over HTTPS (or localhost),
 so for the iPhone it has to be hosted (below).
 
 ## Host free on GitHub Pages
