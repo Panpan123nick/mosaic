@@ -91,9 +91,37 @@ button.glass { font: inherit; font-size: 17px; font-weight: 600; touch-action: m
 #bottom > * { pointer-events: auto; }
 #bottom .round { width: 48px; height: 48px; }
 #bottom .stack { width: 25px; height: 25px; color: var(--accent); }
-.seg3 { display: flex; align-items: center; height: 48px; border-radius: 24px; padding: 4px; font-size: 15px; font-weight: 600; }
-.seg3 span { padding: 0 16px; height: 40px; line-height: 40px; border-radius: 20px; }
-.seg3 span.on { background: var(--seg-on); padding: 0 22px; }
+.seg3 { position: relative; display: flex; align-items: center; height: 48px; border-radius: 24px; padding: 4px; font-size: 15px; font-weight: 600; }
+.seg3 span { position: relative; padding: 0 19px; height: 40px; line-height: 40px; border-radius: 20px; touch-action: manipulation; }
+/* the highlight that slides to the chosen segment */
+.seg-thumb {
+  position: absolute; top: 4px; height: 40px; border-radius: 20px;
+  background: var(--seg-on);
+  transition: left .38s cubic-bezier(.3, 1.35, .5, 1), width .38s cubic-bezier(.3, 1.35, .5, 1);
+}
+
+/* Liquid-glass press: buttons swell a little under the finger and spring back */
+.glass { transition: transform .32s cubic-bezier(.3, 1.6, .5, 1); }
+.glass.pressed { transform: scale(1.1); }
+.seg3.pressed { transform: scale(1.04); }
+@keyframes bounce { 40% { transform: scale(1.18); } 70% { transform: scale(.96); } }
+.glass.bounce { animation: bounce .45s ease; }
+
+/* Filter menu */
+#filterMenu {
+  position: fixed; z-index: 4;
+  top: calc(env(safe-area-inset-top) + 58px); right: 16px;
+  min-width: 230px; border-radius: 22px; padding: 6px 0;
+  font-size: 16px;
+  transform-origin: top right;
+  animation: pop .26s cubic-bezier(.3, 1.4, .5, 1);
+}
+#filterMenu[hidden] { display: none; }
+#filterMenu .item { padding: 11px 18px 11px 40px; position: relative; }
+#filterMenu .item.on::before { content: '✓'; position: absolute; left: 16px; font-weight: 700; }
+#filterMenu .sep { height: .5px; margin: 5px 0; background: var(--glass-line); }
+#filterMenu .sort { color: var(--muted); font-size: 14px; }
+@keyframes pop { from { opacity: 0; transform: scale(.6); } }
 
 /* ---------- Viewer ---------- */
 #viewer { position: fixed; inset: 0; z-index: 5; touch-action: none; overflow: hidden; }

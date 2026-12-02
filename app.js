@@ -52,6 +52,7 @@
   const dbAll = () => tx('readonly', (s) => s.getAll());
   const dbPut = (rec) => tx('readwrite', (s) => s.put(rec));
   const dbDel = (id) => tx('readwrite', (s) => s.delete(id));
+  const dbGet = (id) => tx('readonly', (s) => s.get(id));
   const dbClear = () => tx('readwrite', (s) => s.clear());
 
   function loadImg(src, cors) {
@@ -220,6 +221,15 @@
     p.url = URL.createObjectURL(p.thumb);
     p.img = new Image();
     p.img.onload = requestDraw;
+    p.img.onerror = async () => { // stored picture went stale (iPhone): read it again once
+      if (p.reread || p.id === undefined) return;
+      p.reread = true;
+      const rec = await dbGet(p.id).catch(() => null);
+      if (rec) { p.thumb = rec.thumb; p.full = rec.full; }
+      if (p.url) URL.revokeObjectURL(p.url);
+      thumbsLoaded.delete(p); p.img = null; p.url = null;
+      requestDraw();
+    };
     p.img.src = p.url;
     thumbsLoaded.set(p, true);
     if (thumbsLoaded.size > 150) {
@@ -513,8 +523,10 @@
     const noseR = Math.floor((noseIndex - start) / C), noseC = (noseIndex - start) % C;
     const dc = clamp(noseC - Math.floor(CA / 2), 0, C - CA), dr = noseR - centreRow;
     const photo = new Map();
-    // every row of that level that lines up with a row of the face
-    for (let r = Math.max(0, -dr); r < Math.min(rowsA, R - dr); r++) {
+    // every row of that level that lines up with a row of the face level (the face, and the
+    // older photos above it), so zooming out from anywhere near the bottom swaps nothing
+    const startRow = start / C;
+    for (let r = Math.max(0, -(dr + startRow)); r < Math.min(rowsA, R - dr); r++) {
       for (let c = 0; c < CA; c++) {
         const iA = r * CA + c, br = r + dr;
         if (iA >= N || (iA === N - 1 && jokeIndex >= 0)) continue;
@@ -715,15 +727,16 @@
   }
 
   // Tie levels j and j+1 together at screen point m. Grids line up because both points sit
-  // at the same spot inside their cells. Into the face, the nose goes under the fingers.
+  // at the same spot inside their cells. Into the face, each cell lines up with the face cell
+  // holding the same photo (the bridge).
   function makeLink(j, m) {
     const { i, fx, fy } = cellAt(m);
     if (bridge && bridge.level === j) {
       const CA = levels[j].cols, C = settings.maxCols;
       let iA = -1, iB = -1;
-      if (view.level === j && bridge.photo.has(i)) {
-        iA = i;
-        iB = bridge.start + (Math.floor(i / CA) + bridge.dr) * C + (i % CA) + bridge.dc;
+      if (view.level === j) {
+        const b = bridge.start + (Math.floor(i / CA) + bridge.dr) * C + (i % CA) + bridge.dc;
+        if (b >= 0 && b < N) { iA = i; iB = b; }
       } else if (view.level === j + 1 && i >= bridge.start) {
         const br = Math.floor((i - bridge.start) / C), c = (i - bridge.start) % C - bridge.dc;
         const cand = (br - bridge.dr) * CA + c;
@@ -731,11 +744,11 @@
       }
       if (iA >= 0) { link = { j, pa: cellPoint(j, iA, fx, fy), pb: cellPoint(j + 1, iB, fx, fy), bridged: true }; return; }
     }
-    const intoFace = view.level === j && j + 1 === maxLevel && target && noseIndex >= 0;
-    link = { j, pa: cellPoint(j, i, fx, fy), pb: cellPoint(j + 1, intoFace ? noseIndex : i, fx, fy) };
+    // otherwise the same photo index in both levels (reflow), keeping your place
+    link = { j, pa: cellPoint(j, i, fx, fy), pb: cellPoint(j + 1, i, fx, fy) };
     // At the end of the library, line the two levels up by their last rows instead, so both
     // stay pinned to the bottom (rows still line up: same tile size, same bottom edge).
-    if (!intoFace && atBottom()) { link.pa.y = contentEnd(j); link.pb.y = contentEnd(j + 1); }
+    if (atBottom()) { link.pa.y = contentEnd(j); link.pb.y = contentEnd(j + 1); }
     // The smaller-tile level must cover the whole width under the fading one: shift it
     // sideways by whole tiles (keeps the grid lines lined up) if an edge would show.
     if (view.level === j) {
@@ -828,7 +841,9 @@
         if (progress(cur, eff) >= 1) { commitOther(); continue; }
         return;
       }
-      if (cur > 0 && eff > zone(cur - 1).lo) {             // heading to bigger tiles
+      // heading to bigger tiles (never out of the face: zooming in there just enlarges the
+      // face's own photos, so nothing gets swapped)
+      if (cur > 0 && cur !== maxLevel && eff > zone(cur - 1).lo) {
         if (!link || link.j !== cur - 1) makeLink(cur - 1, m);
         if (progress(cur - 1, eff) <= 0) { commitOther(); continue; }
         return;
@@ -848,9 +863,12 @@
   // After a pinch: snap to the level nearest the current tile size.
   // While magnified on the mosaic, the view must stay inside the content.
   function settleMagnified() {
-    const b = onFace() ? faceBounds(view.k)
-      : { x0: W - W * view.k, x1: 0, y0: H - contentH(maxLevel) * view.k, y1: 0 };
-    animateTo({ k: view.k, tx: clamp(view.tx, b.x0, b.x1), ty: clamp(view.ty, b.y0, b.y1) }, 200);
+    // pinched past the biggest size: spring back (around the middle of the screen)
+    const kMax = levels[START].t / levels[maxLevel].t, k = Math.min(view.k, kMax), s = k / view.k;
+    let tx = W / 2 - (W / 2 - view.tx) * s, ty = H / 2 - (H / 2 - view.ty) * s;
+    const b = onFace() ? faceBounds(k)
+      : { x0: W - W * k, x1: 0, y0: H - contentH(maxLevel) * k, y1: 0 };
+    animateTo({ k, tx: clamp(tx, b.x0, b.x1), ty: clamp(ty, b.y0, b.y1) }, 200);
   }
 
   function settle(m) {
@@ -912,6 +930,8 @@
       let k = pinch.k0 * spread() / pinch.d0;
       // a little rubber band past the biggest tiles and past the whole face
       if (view.level === 0 && k > 1.6) k = 1.6 + (k - 1.6) * 0.3;
+      const faceMax = levels[START].t / levels[maxLevel].t; // face photos up to normal-grid size
+      if (view.level === maxLevel && k > faceMax) k = faceMax + (k - faceMax) * 0.3;
       if (view.level === maxLevel && k < 1) k = 1 - (1 - k) * 0.08; // past the whole face: barely gives
       view.k = k;
       view.tx = m.x - pinch.c.x * k;
@@ -995,17 +1015,51 @@
     return { x: col * T + view.tx, y: (topInset + row * L.t) * view.k + view.ty, w: T, h: T };
   }
 
+  // Load a photo's full-size picture. On iPhone, stored pictures can stop loading after the
+  // app has been in the background; then read it again from storage, and as a last resort use
+  // the small copy, so the viewer never shows a different (left-over) photo instead.
+  async function fullImage(p) {
+    // plain load events: Safari's img.decode() is unreliable
+    const tryUrl = (url) => new Promise((res, rej) => {
+      const im = new Image();
+      im.onload = () => res(im);
+      im.onerror = () => rej(new Error('photo failed to load'));
+      im.src = url;
+    });
+    if (typeof p.full === 'string') return tryUrl(p.full);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const url = URL.createObjectURL(p.full);
+      try { const im = await tryUrl(url); im.blobUrl = url; return im; }
+      catch (_) {
+        URL.revokeObjectURL(url);
+        if (attempt === 0 && p.id !== undefined) {
+          const rec = await dbGet(p.id).catch(() => null);
+          if (!rec) break;
+          p.full = rec.full; p.thumb = rec.thumb;
+        }
+      }
+    }
+    const c = document.createElement('canvas');
+    c.width = c.height = ATLAS;
+    c.getContext('2d').drawImage(atlas, p.ax, p.ay, ATLAS, ATLAS, 0, 0, ATLAS, ATLAS);
+    return tryUrl(c.toDataURL('image/jpeg', 0.9));
+  }
+
+  let openSeq = 0;
   async function openViewer(m) {
     if (view.k !== 1 && view.level !== maxLevel) return; // on the face you can tap while zoomed in
     const { i } = cellAt(m);
     const p = photos[photoAt(view.level, i)];
+    const cell = cellRect(i), seq = ++openSeq;
+    let im;
+    try { im = await fullImage(p); } catch (_) { return; }
+    if (seq !== openSeq) { if (im.blobUrl) URL.revokeObjectURL(im.blobUrl); return; } // a newer tap won
     viewing = p.id;
     if (viewerUrl) URL.revokeObjectURL(viewerUrl);
-    viewerUrl = typeof p.full === 'string' ? null : URL.createObjectURL(p.full);
-    viewerImg.src = viewerUrl || p.full;
-    try { await viewerImg.decode(); } catch (_) {}
-    const iw = viewerImg.naturalWidth || 1, ih = viewerImg.naturalHeight || 1, s = Math.min(W / iw, H / ih);
-    vs = { cell: cellRect(i), fit: { w: iw * s, h: ih * s, x: (W - iw * s) / 2, y: (H - ih * s) / 2 } };
+    viewerUrl = im.blobUrl || null;
+    viewerImg.src = im.src;
+    const iw = im.naturalWidth || 1, ih = im.naturalHeight || 1, s = Math.min(W / iw, H / ih);
+    vs = { cell, photo: p, fit: { w: iw * s, h: ih * s, x: (W - iw * s) / 2, y: (H - ih * s) / 2 } };
     viewerImg.style.width = vs.fit.w + 'px';
     viewerImg.style.height = vs.fit.h + 'px';
     viewerImg.style.transform = xf(vs.fit.x, vs.fit.y, 1);
@@ -1029,16 +1083,30 @@
     };
   }
 
-  let vdrag = null;
+  let vdrag = null, holdTimer = 0;
   viewer.addEventListener('pointerdown', (e) => {
     if (vdrag || !vs) return;
     viewer.setPointerCapture(e.pointerId);
     vdrag = { id: e.pointerId, x0: e.clientX, y0: e.clientY, t: performance.now(), hist: [[performance.now(), e.clientY]], dx: 0, dy: 0 };
+    // Performer only: press and hold an open photo to take it out of the app (e.g. one that's
+    // too easy to spot). Your real camera roll isn't touched.
+    clearTimeout(holdTimer);
+    holdTimer = setTimeout(() => removeShownPhoto(), 900);
   });
+  async function removeShownPhoto() {
+    const p = vs && vs.photo;
+    vdrag = null;
+    if (!p || p.id === undefined) return;
+    if (!confirm('Remove this photo from the app? (Your real camera roll is not touched.)')) return;
+    await dbDel(p.id);
+    viewer.hidden = true;
+    await reloadAll();
+  }
   viewer.addEventListener('pointermove', (e) => {
     if (!vdrag || e.pointerId !== vdrag.id) return;
     vdrag.dx = e.clientX - vdrag.x0;
     vdrag.dy = e.clientY - vdrag.y0;
+    if (Math.abs(vdrag.dx) > 8 || Math.abs(vdrag.dy) > 8) clearTimeout(holdTimer);
     vdrag.hist.push([performance.now(), e.clientY]);
     if (vdrag.hist.length > 5) vdrag.hist.shift();
     const dy = vdrag.dy > 0 ? vdrag.dy : vdrag.dy * 0.25; // dragging up barely moves it
@@ -1049,6 +1117,7 @@
     viewerBg.style.opacity = 1 - clamp(dy / (H * 0.35), 0, 1);
   });
   function viewerUp(e) {
+    clearTimeout(holdTimer);
     if (!vdrag || e.pointerId !== vdrag.id) return;
     const d = vdrag;
     vdrag = null;
@@ -1109,36 +1178,73 @@
   const PERSON = /\((born|b\.|c\.)?\s*\d{4}|\d{4}\s*[–-]\s*\d{4}|\b(actor|actress|singer|rapper|musician|songwriter|footballer|soccer|basketball|athlete|player|youtuber|streamer|comedian|model|presenter|host|personality|entrepreneur|business(man|woman)|politician|influencer|boxer|wrestler|dancer|director|author|writer|celebrity|chef|tennis|golfer|racing driver|character|superhero|president|king|queen|prince|princess)\b/i;
   let lookupSeq = 0;
 
+  // One request: up to 10 search results with photo, description and last-30-days page views,
+  // plus Wikipedia's spelling suggestion ("Zendya" → "zendaya").
   async function wikiSearch(q) {
+    const enc = encodeURIComponent(q);
     const u = 'https://en.wikipedia.org/w/api.php?action=query&format=json&origin=*&redirects=1' +
-      '&generator=search&gsrlimit=4&gsrsearch=' + encodeURIComponent(q) +
-      '&prop=pageimages|description&piprop=thumbnail&pithumbsize=800';
-    const r = await fetch(u);
-    const j = await r.json();
-    const pages = Object.values((j.query && j.query.pages) || {});
-    pages.sort((a, b) => a.index - b.index);
-    return pages;
+      '&generator=search&gsrlimit=10&gsrsearch=' + enc +
+      '&prop=pageimages|description|pageviews&piprop=thumbnail&pithumbsize=800&pvipdays=30' +
+      '&list=search&srsearch=' + enc + '&srinfo=suggestion&srlimit=1&srprop=';
+    const j = await (await fetch(u)).json();
+    const q2 = j.query || {};
+    return { pages: Object.values(q2.pages || {}), suggestion: (q2.searchinfo || {}).suggestion || null };
   }
 
-  const norm = (s) => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
-
-  // strict: from speech, so it must look like a person and match the words heard.
-  async function findPerson(q, strict) {
-    const pages = await wikiSearch(q);
-    const words = norm(q).split(/\s+/).filter(Boolean);
-    for (const p of pages) {
-      if (!p.thumbnail) continue;
-      const title = norm(p.title.replace(/\s*\(.*\)$/, ''));
-      if (strict) {
-        if (!PERSON.test(p.description || '')) continue;
-        const lastWord = words[words.length - 1];
-        const joined = title.replace(/[^a-z0-9]/g, ''); // "MrBeast" vs "mr beast"
-        const sameWord = title.split(/\s+/).some((w) => w === lastWord || (lastWord.length > 4 && w.startsWith(lastWord.slice(0, 4))));
-        if (!sameWord && !joined.includes(words.join('').replace(/[^a-z0-9]/g, ''))) continue;
+  const norm = (s) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  const squash = (s) => norm(s).replace(/[^a-z0-9]/g, '');
+  const baseTitle = (t) => t.replace(/\s*\(.*\)$/, '');
+  // 1 = same letters, 0 = nothing alike ("billyeilish" vs "billieeilish" ≈ 0.83).
+  function similarity(a, b) {
+    a = squash(a); b = squash(b);
+    if (!a || !b) return 0;
+    const d = Array.from({ length: b.length + 1 }, (_, i) => i);
+    for (let i = 1; i <= a.length; i++) {
+      let prev = d[0]; d[0] = i;
+      for (let j = 1; j <= b.length; j++) {
+        const tmp = d[j];
+        d[j] = Math.min(d[j] + 1, d[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+        prev = tmp;
       }
-      return { name: p.title.replace(/\s*\(.*\)$/, ''), desc: p.description || '', src: p.thumbnail.source };
     }
-    return null;
+    return 1 - d[b.length] / Math.max(a.length, b.length);
+  }
+  // Leaning towards people a 16–20-year-old audience knows: born more recently, or online stars.
+  function youthBonus(desc) {
+    const m = /born (\d{4})/.exec(desc || '');
+    const year = m ? +m[1] : 0;
+    let b = year >= 1995 ? 0.6 : year >= 1985 ? 0.4 : year >= 1975 ? 0.15 : 0;
+    if (/youtuber|tiktok|streamer|influencer|rapper|twitch/i.test(desc || '')) b += 0.25;
+    return b;
+  }
+
+  // Best person for what was heard (strict) or typed. Scores each result by how closely its
+  // name matches (counts most, so "Michael Jordan" stays the basketball player), how many
+  // people read about them lately, and the youth bonus. Misspelt? Try Wikipedia's suggestion.
+  async function findPerson(q, strict) {
+    const pick = ({ pages }, query) => {
+      let best = null, bestScore = -Infinity;
+      for (const p of pages) {
+        if (!p.thumbnail) continue;
+        const desc = p.description || '';
+        if (!PERSON.test(desc)) continue;
+        const sim = Math.max(similarity(query, baseTitle(p.title)),
+          // "Drake" matches "Drake (musician)"; a surname alone also counts a bit
+          squash(baseTitle(p.title)).includes(squash(query)) ? 0.85 : 0);
+        if (sim < (strict ? 0.78 : 0.6)) continue;
+        const views = Object.values(p.pageviews || {}).reduce((s, v) => s + (v || 0), 0);
+        const score = sim * 5 + Math.log10(views + 10) + youthBonus(desc);
+        if (score > bestScore) { bestScore = score; best = p; }
+      }
+      return best;
+    };
+    let res = await wikiSearch(q), best = pick(res, q);
+    if (!best && res.suggestion && squash(res.suggestion) !== squash(q)) {
+      const fixed = res.suggestion;
+      best = pick(await wikiSearch(fixed), fixed);
+    }
+    if (!best) return null;
+    return { name: baseTitle(best.title), desc: best.description || '', src: best.thumbnail.source };
   }
 
   async function useName(q, strict) {
@@ -1290,6 +1396,50 @@
   });
   // Any touch: keep the screen on and (re)start the mic. iPhone needs a tap to allow both.
   function wake() { keepAwake(); startListening(); }
+
+  // ---------- Buttons: they all respond, like Photos ----------
+  // Liquid-glass press on every glass button
+  document.querySelectorAll('#top .glass, #bottom .glass').forEach((el) => {
+    el.addEventListener('pointerdown', () => el.classList.add('pressed'));
+    ['pointerup', 'pointercancel', 'pointerleave'].forEach((t) => el.addEventListener(t, () => el.classList.remove('pressed')));
+  });
+  // Years / Months / All: the highlight slides to the tapped one
+  const seg3 = $('#seg3'), segThumb = seg3.querySelector('.seg-thumb');
+  function placeSegThumb(animate) {
+    const on = seg3.querySelector('span.on');
+    if (!animate) segThumb.style.transition = 'none';
+    segThumb.style.left = on.offsetLeft + 'px';
+    segThumb.style.width = on.offsetWidth + 'px';
+    if (!animate) { segThumb.getBoundingClientRect(); segThumb.style.transition = ''; }
+  }
+  seg3.querySelectorAll('span').forEach((sp) => sp.addEventListener('click', () => {
+    seg3.querySelectorAll('span').forEach((x) => x.classList.toggle('on', x === sp));
+    placeSegThumb(true);
+  }));
+  setTimeout(() => placeSegThumb(false), 0);
+  window.addEventListener('load', () => placeSegThumb(false));
+  window.addEventListener('resize', () => placeSegThumb(false));
+  // Select ↔ Cancel
+  $('#selectBtn').addEventListener('click', (e) => {
+    e.currentTarget.textContent = e.currentTarget.textContent === 'Select' ? 'Cancel' : 'Select';
+  });
+  // Filter menu: opens, the check mark moves, a tap anywhere else closes it
+  const filterMenu = $('#filterMenu');
+  $('#filterBtn').addEventListener('click', (e) => { e.stopPropagation(); filterMenu.hidden = !filterMenu.hidden; });
+  filterMenu.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const it = e.target.closest('.item[data-v]');
+    if (it) filterMenu.querySelectorAll('.item[data-v]').forEach((x) => x.classList.toggle('on', x === it));
+    setTimeout(() => { filterMenu.hidden = true; }, 160);
+  });
+  document.addEventListener('pointerdown', (e) => {
+    if (!filterMenu.hidden && !e.target.closest('#filterMenu, #filterBtn')) filterMenu.hidden = true;
+  }, true);
+  // Bottom-left button: a bounce
+  $('#collBtn').addEventListener('click', (e) => {
+    const el = e.currentTarget;
+    el.classList.remove('bounce'); void el.offsetWidth; el.classList.add('bounce');
+  });
 
   // ---------- Search (backup input) ----------
   const search = $('#search'), searchInput = $('#searchInput');
@@ -1534,5 +1684,5 @@
     const z = morphAt();
     return z ? { cur: at(view), other: at(otherView()) } : { cur: at(view) };
   }
-  window.mosaic = { viewing: () => viewing, probe, stats, settings, buildCells, measure, useName, findPerson, candidates, view, levels: () => levels, settle, morphAt: () => morphAt(), link: () => link };
+  window.mosaic = { bridge: () => bridge && { level: bridge.level, dr: bridge.dr, dc: bridge.dc, start: bridge.start, size: bridge.photo.size }, similarity, viewing: () => viewing, probe, stats, settings, buildCells, measure, useName, findPerson, candidates, view, levels: () => levels, settle, morphAt: () => morphAt(), link: () => link };
 })();

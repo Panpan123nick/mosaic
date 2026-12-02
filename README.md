@@ -42,9 +42,15 @@ Settings → Pages → deploy from `main`, root. Then on the iPhone open
 - Pinch out: each step morphs into the next with your fingers. The step before the face shows
   the face's own photos (in the same places), so the last pinch just colours them in and keeps
   zooming out until the whole face shows. You can stop halfway. Pinch in on the face to
-  magnify it.
+  magnify it: the same photos just get bigger (up to normal-grid size), nothing swaps.
 - Tap a photo to open it (grows from its thumbnail); swipe down to close it. On the face,
   tap the tip of the nose to open your must-include photo.
+- Press and hold an open photo: remove it from the app (for photos that are too easy to
+  spot). Your real camera roll isn't touched.
+- Names: typos are corrected ("Zendya" → Zendaya), and when several people share a name it
+  picks the one people are reading about most lately, leaning towards younger stars.
+- Every button responds like Photos (Years/Months/All slide, Select ↔ Cancel, filter menu),
+  but they don't change the library.
 - **Face strength** (settings): how strongly the tiles take on the face's colours. Default 40%
   looks like a real photo mosaic; higher is sharper but starts to look too perfect.
 - No photo, or look-alike of it, repeats within 60% of the library size in grid positions.
