@@ -32,21 +32,26 @@ Settings → Pages → deploy from `main`, root. Then on the iPhone open
 
 ## Performer controls
 - Tap the screen once after opening: starts the mic and keeps the screen awake.
-- Subtitle "… Items" = listening. "… Photos" = mic off.
-- When it catches a name: the face is built, the count goes up by one, and the mic
-  switches off so the orange dot is gone before you lift the phone. To listen again:
-  settings → Start listening, or close and reopen the app.
-- Press and hold **Library**: the subtitle shows the name it heard. Keep holding 2 s: settings.
+- **Ready signal = the last date under "Library"** (scrolled to the bottom, the newest photos):
+  today = face ready; yesterday = listening, no name yet; 2 days ago = mic off, no name.
+- When it catches a name it builds the face and switches the mic off, so the orange dot is
+  gone before you lift the phone. To listen again: settings → Start listening, or close and
+  reopen the app.
+- Press and hold **Library**: the date line shows the name it heard. Keep holding 2 s: settings.
 - Backup: tap the search button, type the name, press Search.
-- Pinch out: on the last pinch the face grows into view, big and cropped at first, then
-  whole (you can stop halfway). A pinch-in on the face magnifies it (the face stays);
-  pinch further to go back to the normal grid.
+- Pinch out: each step morphs into the next with your fingers. The step before the face shows
+  the face's own photos (in the same places), so the last pinch just colours them in and keeps
+  zooming out until the whole face shows. You can stop halfway. Pinch in on the face to
+  magnify it.
 - Tap a photo to open it (grows from its thumbnail); swipe down to close it. On the face,
   tap the tip of the nose to open your must-include photo.
-- No photo, or look-alike of it, repeats within 60% of the library size in grid positions
-  (1,000 photos: 600 positions, 12 rows even at the smallest tiles).
+- **Face strength** (settings): how strongly the tiles take on the face's colours. Default 40%
+  looks like a real photo mosaic; higher is sharper but starts to look too perfect.
+- No photo, or look-alike of it, repeats within 60% of the library size in grid positions.
 
 ## Known limits
+- The home-screen icon only changes if you remove the app and add it again, which also
+  deletes the photos saved in it (you'd add them again).
 - Needs internet during the show (name lookup and photo come from Wikipedia).
 - iPhone shows an orange microphone dot while listening; it can't be hidden, which is why
   the mic switches itself off once it has the name.

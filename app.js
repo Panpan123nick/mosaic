@@ -7,11 +7,14 @@
 
   // ---------- Settings ----------
   const KEY = 'mosaic.settings.v1';
-  const DEFAULTS = { maxCols: 50, tint: 0.6, seed: (Math.random() * 1e9) | 0, v: 2 };
+  const DEFAULTS = { maxCols: 50, tint: 0.4, seed: (Math.random() * 1e9) | 0, v: 3 };
   let settings = { ...DEFAULTS }, saved = {};
   try { saved = JSON.parse(localStorage.getItem(KEY) || '{}'); settings = { ...DEFAULTS, ...saved }; } catch (_) {}
   const saveSettings = () => { try { localStorage.setItem(KEY, JSON.stringify(settings)); } catch (_) {} };
-  if (saved.maxCols && saved.v !== 2) { settings.maxCols = DEFAULTS.maxCols; settings.v = 2; } // new default face resolution
+  // One-time updates to new defaults for settings saved by older versions.
+  if (saved.maxCols && !(saved.v >= 2)) settings.maxCols = DEFAULTS.maxCols; // sharper face
+  if (saved.tint && !(saved.v >= 3)) settings.tint = DEFAULTS.tint;          // subtler, more "real" face
+  settings.v = DEFAULTS.v;
   saveSettings(); // keeps the random seed, so the library looks the same every launch
 
   function rng(seed) { // mulberry32
@@ -300,6 +303,15 @@
     const ids = new Map();
     photos.forEach((p, i) => { const r = find(i); if (!ids.has(r)) ids.set(r, ids.size); p.group = ids.get(r); });
     groupCount = ids.size;
+    // About one in eight photos shows a video length, like a real camera roll.
+    const vr = rng(settings.seed ^ 0x5bd1);
+    photos.forEach((p) => {
+      p.video = null;
+      if (p.kind === 'auto' && vr() < 0.13) {
+        const sec = vr() < 0.75 ? 2 + Math.floor(vr() * 40) : 40 + Math.floor(vr() * 100);
+        p.video = Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0');
+      }
+    });
     libInfo();
   }
 
@@ -311,10 +323,15 @@
   let maxLevel = 0;
   let mosaicRows = 0, N = 0;
   let assign = new Int32Array(0);   // cell → photo index
-  let tint = [];                    // cell → 'rgb()' or null
+  let grade = [];                   // face cell → { mul, scr } colour grade, or null
+  let daysAgo = new Int32Array(0);  // position → how many days before the newest photo it was "taken"
+  let faceCache = null;             // the finished face, drawn once (see faceImage)
   let target = null;                // { name, desc, src, image }
   let overlay = null;               // the face at high resolution, laid faintly over the mosaic
   let noseIndex = -1;               // grid cell at the tip of the nose
+  // The level before the face shows the face's own photos, bigger, in the same arrangement,
+  // so pinching out from it swaps nothing: { level, photo: Map, dr, dc, start }.
+  let bridge = null;
   let ready = false;
 
   function safeInsets() {
@@ -328,12 +345,16 @@
   }
 
   function measure() {
-    W = window.innerWidth; H = window.innerHeight;
+    // The canvas's real on-screen size, not window.innerHeight: in an iPhone home-screen app
+    // the two can differ (status bar area), which would stretch the drawing and make taps land
+    // on the wrong photo.
+    const box = canvas.getBoundingClientRect();
+    W = box.width || window.innerWidth; H = box.height || window.innerHeight;
     dpr = Math.min(window.devicePixelRatio || 1, 3);
     canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
     const [st, sb] = safeInsets();
     topInset = st + 92;
-    bottomInset = sb + 78;
+    bottomInset = sb + 62; // last row sits just above the floating bottom bar
     // The step before the face is a smooth zoom (see settle), not another reflow.
     const cols = [3, 5, 9, 15].filter((c) => c < settings.maxCols / 2.5);
     cols.push(settings.maxCols);
@@ -341,6 +362,7 @@
     maxLevel = levels.length - 1;
   }
 
+  const START = 1; // level Photos opens at: 5 across
   const neededRows = () => Math.ceil((H - bottomInset) / levels[maxLevel].t) + 1;
 
   function buildCells() {
@@ -348,7 +370,8 @@
     const extraRows = Math.ceil(mosaicRows * 0.6);
     N = settings.maxCols * (mosaicRows + extraRows);
     assign = new Int32Array(N);
-    tint = new Array(N).fill(null);
+    grade = new Array(N).fill(null);
+    faceCache = null;
     // No photo (or look-alike) repeats within WIN positions, so you never see a duplicate nearby.
     const r = rng(settings.seed), P = photos.length, win = repeatWindow(), skip = reservedGroups();
     const last = new Float64Array(groupCount).fill(-Infinity);
@@ -364,7 +387,15 @@
       last[photos[p].group] = i;
     }
     if (jokeIndex >= 0) assign[N - 1] = jokeIndex;
+    // Days ago for every position, newest last: a few photos a day, with quiet days in between.
+    daysAgo = new Int32Array(N);
+    const dr = rng(settings.seed ^ 0x2c1b);
+    for (let i = N - 1, d = 0, left = 1 + Math.floor(dr() * 9); i >= 0; i--) {
+      daysAgo[i] = d;
+      if (--left <= 0) { d += 1 + (dr() < 0.35 ? Math.floor(dr() * 4) : 0); left = 1 + Math.floor(dr() * (dr() < 0.2 ? 25 : 9)); }
+    }
     ready = false;
+    bridge = null;
     if (target) { buildMosaic(target.image, target.face); ready = true; }
     updateSubtitle();
   }
@@ -447,7 +478,6 @@
       if (pick < 0) pick = assign[i];
       assign[i] = pick;
       last[photos[pick].group] = i;
-      tint[i] = `rgb(${r},${g},${b})`;
     }
     // Must-include photos: tip of the nose first, then spaced out around it.
     const SPOTS = [[0, 0], [-2, -1], [2, -1], [0, 2], [-3, 2], [3, 2], [-2, -4], [2, -4], [0, -3], [-4, 0], [4, 0], [0, 4]];
@@ -456,22 +486,66 @@
       assign[start + row * C + col] = p;
     });
     if (jokeIndex >= 0) assign[N - 1] = jokeIndex;
+    // Colour grade per cell: multiply darkens channels that are too bright, screen lifts the
+    // ones too dark, so the tile's average lands on the face's colour while the photo keeps
+    // its own contrast (unlike a flat colour wash, which looks like tinted glass).
+    for (let k = 0; k < C * R; k++) {
+      const i = start + k, m = photos[assign[i]].avg, mul = [], scr = [];
+      for (let ch = 0; ch < 3; ch++) {
+        const t = px[k * 4 + ch] / 255, a = clamp(m[ch] / 255, 0.02, 0.98);
+        mul.push(Math.round(255 * Math.min(1, t / a)));
+        scr.push(Math.round(255 * (t > a ? 1 - (1 - t) / (1 - a) : 0)));
+      }
+      grade[i] = { mul: `rgb(${mul})`, scr: `rgb(${scr})` };
+    }
+    faceCache = null;
+    buildBridge(start, C, R);
     requestDraw();
   }
 
-  // Colour wash over each tile: strong when the tiles are tiny (the face reads),
-  // faint when they are big (they look like ordinary photos).
-  // One smooth curve over tile size, so the colour builds up gradually as you zoom out.
-  function tintAlpha(T) {
-    const tMin = levels[maxLevel].t, tBig = W / 6;
-    const x = clamp(Math.log(tBig / T) / Math.log(tBig / tMin), 0, 1);
-    return settings.tint * (0.12 + 0.88 * Math.pow(x, 1.6));
+  // Copy a window of the face (around the nose) onto the bottom of the level before it:
+  // cell (r, c) there shows the photo of face cell (r + dr, c + dc), centred on screen.
+  function buildBridge(start, C, R) {
+    bridge = null;
+    if (maxLevel < 1 || noseIndex < 0) return;
+    const LA = maxLevel - 1, A = levels[LA], CA = A.cols, rowsA = rowsOf(LA);
+    const centreRow = Math.floor((H / 2 - minTy(LA) - topInset) / A.t);
+    const noseR = Math.floor((noseIndex - start) / C), noseC = (noseIndex - start) % C;
+    const dc = clamp(noseC - Math.floor(CA / 2), 0, C - CA), dr = noseR - centreRow;
+    const photo = new Map();
+    // every row of that level that lines up with a row of the face
+    for (let r = Math.max(0, -dr); r < Math.min(rowsA, R - dr); r++) {
+      for (let c = 0; c < CA; c++) {
+        const iA = r * CA + c, br = r + dr;
+        if (iA >= N || (iA === N - 1 && jokeIndex >= 0)) continue;
+        const iB = start + br * C + c + dc;
+        photo.set(iA, assign[iB]);
+      }
+    }
+    bridge = { level: LA, photo, dr, dc, start };
   }
+  const photoAt = (li, i) => (bridge && li === bridge.level && bridge.photo.has(i) ? bridge.photo.get(i) : assign[i]);
+
+  // How developed the face is, from its tile size: 0 where the morph into the face starts
+  // (so the tiles there look exactly like the level before), 1 from 1.25× zoom down to the
+  // whole face. In between it eases in, so the face develops as you pinch out.
+  function faceStrength(T) {
+    const from = levels[maxLevel - 1] ? levels[maxLevel - 1].t : T, to = levels[maxLevel].t * 1.25;
+    const x = clamp(Math.log(from / T) / Math.log(from / to), 0, 1);
+    return x * x * (3 - 2 * x);
+  }
+  // Face strength setting → how far tiles are graded to the face's colours, and how much of
+  // the face photo itself shows through (the overlay adds detail a real mosaic couldn't have,
+  // so it's kept low: too much looks too good to be true).
+  const gradeAmount = () => clamp(settings.tint / 0.6 * 0.82, 0, 1);
+  const overlayAmount = () => clamp(settings.tint / 0.6 * 0.12, 0, 0.5);
 
   // ---------- Drawing ----------
   // View: content point (cx, cy) appears on screen at (cx*k + tx, cy*k + ty).
   const view = { level: 0, k: 1, tx: 0, ty: 0 };
-  let fade = null;   // old layer fading out after a level change
+  // While a pinch is between two levels, both are drawn at the same tile size with their
+  // grids lined up, and the pinch decides how much of each shows (see morphAt).
+  let link = null;   // { j, pa, pb }: content points in levels j and j+1 that sit on the same screen spot
   let anim = null;   // { from, to, t0, dur }
   let fling = null;  // { v } px/ms
   let drawQueued = false;
@@ -500,11 +574,8 @@
       else if (Math.abs(fling.v) < 0.02) fling = null;
       else more = true;
     }
-    if (fade) {
-      fade.alpha = 1 - clamp((now - fade.t0) / 200, 0, 1);
-      if (fade.alpha <= 0) fade = null; else more = true;
-    }
     render();
+    updateSubtitle(); // the dates follow what's on screen
     if (more) requestDraw();
   }
 
@@ -513,47 +584,101 @@
     ctx.globalAlpha = 1;
     ctx.fillStyle = getComputedStyle(document.body).backgroundColor;
     ctx.fillRect(0, 0, W, H);
-    drawLayer(view.level, view.k, view.tx, view.ty, 1);
-    if (fade) drawLayer(fade.level, fade.k, fade.tx, fade.ty, fade.alpha);
+    const z = morphAt();
+    if (z) {
+      // the smaller-tile level underneath, the bigger-tile level on top fading out
+      const o = otherView(), vA = view.level === z.j ? view : o, vB = view.level === z.j ? o : view;
+      drawLayer(z.j + 1, vB.k, vB.tx, vB.ty, 1);
+      drawLayer(z.j, vA.k, vA.tx, vA.ty, 1 - z.p);
+    } else {
+      drawLayer(view.level, view.k, view.tx, view.ty, 1);
+    }
     ctx.globalAlpha = 1;
   }
 
-  function drawLayer(li, k, tx, ty, alpha) {
+  function drawLayer(li, k, tx, ty, alpha, c = ctx, forCache = false) {
     const L = levels[li], cols = L.cols, t = L.t, T = t * k;
     const rows = rowsOf(li);
     const r0 = Math.max(0, Math.floor((-ty / k - topInset) / t));
     const r1 = Math.min(rows - 1, Math.floor(((H - ty) / k - topInset) / t));
     const c0 = Math.max(0, Math.floor(-tx / k / t));
     const c1 = Math.min(cols - 1, Math.floor((W - tx) / k / t));
-    const gap = T > 60 ? 4 / 3 : T > 20 ? 2 / 3 : T > 14 ? 1 / dpr : 0;
+    const gap = T > 20 ? 2 / 3 : T > 14 ? 1 / dpr : 0; // hairlines, like Photos
     const small = T * dpr < 110;
-    // On the face level the face photo itself is laid over the tiles (finer detail than the
-    // tiles alone); the wash never drops below half strength there, so the face doesn't dissolve.
     const face = li === maxLevel && overlay && target;
-    const a = (face ? Math.max(tintAlpha(T), settings.tint * 0.55) : tintAlpha(T)) * alpha;
+    const g = face ? (forCache ? 1 : faceStrength(T)) : 0;
+    const faceTop = N / settings.maxCols - mosaicRows; // first row of the face
+    // Fully developed face at (nearly) full zoom-out: draw the finished face in one go.
+    const cached = face && !forCache && g >= 1 && alpha === 1;
     for (let r = r0; r <= r1; r++) {
+      if (cached && r >= faceTop) break;
       const y = (topInset + r * t) * k + ty;
-      for (let c = c0; c <= c1; c++) {
-        const i = r * cols + c;
+      for (let col = c0; col <= c1; col++) {
+        const i = r * cols + col;
         if (i >= N) break;
-        const x = c * t * k + tx;
-        const p = photos[assign[i]];
-        ctx.globalAlpha = alpha;
+        const x = col * t * k + tx;
+        const p = photos[photoAt(li, i)];
+        c.globalAlpha = alpha;
         const im = small ? null : thumbFor(p);
-        if (im) ctx.drawImage(im, x, y, T - gap, T - gap);
-        else ctx.drawImage(atlas, p.ax, p.ay, ATLAS, ATLAS, x, y, T - gap, T - gap);
-        if (tint[i] && a > 0 && !face) {
-          ctx.globalAlpha = a;
-          ctx.fillStyle = tint[i];
-          ctx.fillRect(x, y, T - gap, T - gap);
+        if (im) c.drawImage(im, x, y, T - gap, T - gap);
+        else c.drawImage(atlas, p.ax, p.ay, ATLAS, ATLAS, x, y, T - gap, T - gap);
+        if (T >= 56 && p.video) videoLabel(c, p.video, x + T - gap - 5, y + T - gap - 5, alpha);
+      }
+    }
+    if (cached) {
+      const fc = faceImage();
+      c.globalAlpha = 1;
+      c.drawImage(fc, tx, (topInset + faceTop * t) * k + ty, W * k, mosaicRows * t * k);
+      return;
+    }
+    if (!face || g <= 0) return;
+    // Colour grade (partial strength = partial alpha, which is exact for multiply and screen).
+    const fr0 = Math.max(r0, faceTop);
+    for (const [op, key] of [['multiply', 'mul'], ['screen', 'scr']]) {
+      c.globalCompositeOperation = op;
+      c.globalAlpha = g * gradeAmount() * alpha;
+      for (let r = fr0; r <= r1; r++) {
+        const y = (topInset + r * t) * k + ty;
+        for (let col = c0; col <= c1; col++) {
+          const gr = grade[r * cols + col];
+          if (!gr) continue;
+          c.fillStyle = gr[key];
+          c.fillRect(col * t * k + tx, y, T - gap, T - gap);
         }
       }
     }
-    if (face && a > 0) {
-      const C = settings.maxCols, startRow = N / C - mosaicRows;
-      ctx.globalAlpha = a;
-      ctx.drawImage(overlay, tx, (topInset + startRow * t) * k + ty, C * t * k, mosaicRows * t * k);
-    }
+    c.globalCompositeOperation = 'source-over';
+    c.globalAlpha = g * overlayAmount() * alpha;
+    c.drawImage(overlay, tx, (topInset + faceTop * t) * k + ty, cols * t * k, mosaicRows * t * k);
+  }
+
+  // Video length in the corner of a tile, like Photos ("0:13").
+  function videoLabel(c, text, x, y, alpha) {
+    c.globalAlpha = alpha;
+    c.font = '600 12.5px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+    c.textAlign = 'right';
+    c.textBaseline = 'alphabetic';
+    c.shadowColor = 'rgba(0, 0, 0, .55)';
+    c.shadowBlur = 3;
+    c.fillStyle = '#fff';
+    c.fillText(text, x, y);
+    c.shadowBlur = 0;
+    c.shadowColor = 'transparent';
+  }
+
+  // The whole face at full zoom-out, drawn once into its own canvas: ~5,000 tiles plus two
+  // grading passes would be too slow to redraw on every frame of a pinch.
+  function faceImage() {
+    if (faceCache) return faceCache;
+    const t = levels[maxLevel].t, top = topInset + (N / settings.maxCols - mosaicRows) * t;
+    const cv = document.createElement('canvas');
+    cv.width = Math.round(W * dpr);
+    cv.height = Math.round(mosaicRows * t * dpr);
+    const c = cv.getContext('2d');
+    c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    drawLayer(maxLevel, 1, 0, -top, 1, c, true);
+    faceCache = cv;
+    return cv;
   }
 
   // Which cell (and where inside it) sits under screen point m in the current view.
@@ -565,22 +690,151 @@
     return { i: Math.min(N - 1, row * L.cols + col), fx: cx / L.t - col, fy: (cy - topInset) / L.t - row };
   }
 
-  // Reflow into another level, keeping the photo under m where it is on screen.
-  function switchLevel(li, m) {
-    if (li === view.level) return;
-    let { i, fx, fy } = cellAt(m);
-    // Zooming out into the face: start with the face centred under the fingers, so it
-    // grows into view as you keep pinching.
-    if (li === maxLevel && view.level < li && noseIndex >= 0 && target) { i = noseIndex; fx = fy = 0.5; }
-    const eff = levels[view.level].t * view.k;
-    fade = { level: view.level, k: view.k, tx: view.tx, ty: view.ty, alpha: 1, t0: performance.now() };
+  // ---------- Morphing between levels ----------
+  // Pinching from level j (bigger tiles) towards j+1 (smaller) crossfades between them while
+  // the tile size is between `hi` and `lo`. Into the face it starts early and ends with the
+  // face still big (the in-between stage), so it grows into view as you keep pinching.
+  function zone(j) {
+    const A = levels[j], B = levels[j + 1];
+    return { hi: A.t, lo: j + 1 === maxLevel ? A.t * 0.7 : B.t * 1.1 };
+  }
+  const effSize = () => levels[view.level].t * view.k;
+  // How far through the morph between j and j+1 a tile size is: 0 = all j, 1 = all j+1.
+  const progress = (j, eff) => { const z = zone(j); return clamp((z.hi - eff) / (z.hi - z.lo), 0, 1); };
+
+  // The current morph, if the view is part-way between the two levels of the link.
+  function morphAt() {
+    if (!link || (view.level !== link.j && view.level !== link.j + 1)) return null;
+    const p = progress(link.j, effSize());
+    return p > 0 && p < 1 ? { j: link.j, p } : null;
+  }
+
+  function cellPoint(li, idx, fx, fy) {
     const L = levels[li];
-    const col = i % L.cols, row = Math.floor(i / L.cols);
-    view.level = li;
-    view.k = eff / L.t;
-    view.tx = m.x - (col + fx) * L.t * view.k;
-    view.ty = m.y - (topInset + (row + fy) * L.t) * view.k;
-    requestDraw();
+    return { x: (idx % L.cols + fx) * L.t, y: topInset + (Math.floor(idx / L.cols) + fy) * L.t };
+  }
+
+  // Tie levels j and j+1 together at screen point m. Grids line up because both points sit
+  // at the same spot inside their cells. Into the face, the nose goes under the fingers.
+  function makeLink(j, m) {
+    const { i, fx, fy } = cellAt(m);
+    if (bridge && bridge.level === j) {
+      const CA = levels[j].cols, C = settings.maxCols;
+      let iA = -1, iB = -1;
+      if (view.level === j && bridge.photo.has(i)) {
+        iA = i;
+        iB = bridge.start + (Math.floor(i / CA) + bridge.dr) * C + (i % CA) + bridge.dc;
+      } else if (view.level === j + 1 && i >= bridge.start) {
+        const br = Math.floor((i - bridge.start) / C), c = (i - bridge.start) % C - bridge.dc;
+        const cand = (br - bridge.dr) * CA + c;
+        if (c >= 0 && c < CA && bridge.photo.has(cand)) { iA = cand; iB = i; }
+      }
+      if (iA >= 0) { link = { j, pa: cellPoint(j, iA, fx, fy), pb: cellPoint(j + 1, iB, fx, fy), bridged: true }; return; }
+    }
+    const intoFace = view.level === j && j + 1 === maxLevel && target && noseIndex >= 0;
+    link = { j, pa: cellPoint(j, i, fx, fy), pb: cellPoint(j + 1, intoFace ? noseIndex : i, fx, fy) };
+    // At the end of the library, line the two levels up by their last rows instead, so both
+    // stay pinned to the bottom (rows still line up: same tile size, same bottom edge).
+    if (!intoFace && atBottom()) { link.pa.y = contentEnd(j); link.pb.y = contentEnd(j + 1); }
+    // The smaller-tile level must cover the whole width under the fading one: shift it
+    // sideways by whole tiles (keeps the grid lines lined up) if an edge would show.
+    if (view.level === j) {
+      const o = otherView(), tb = levels[j + 1].t;
+      if (o.tx > 0) link.pb.x += Math.ceil(o.tx / (tb * o.k)) * tb;
+      else if (o.tx + W * o.k < W) link.pb.x -= Math.ceil((W - o.tx - W * o.k) / (tb * o.k)) * tb;
+    } else if (!(bridge && bridge.level === j)) {
+      // Zooming in: the bigger-tile level (narrower than the screen at first) comes in
+      // centred, shifted by whole tiles, instead of hanging off one side.
+      const o = otherView(), ta = levels[j].t, centre = (W - W * Math.min(1, o.k)) / 2;
+      link.pa.x += Math.round((o.tx - centre) / (ta * o.k)) * ta;
+    }
+  }
+
+  // Where the other level of the link sits on screen, given the current view.
+  function otherView() {
+    const isA = view.level === link.j;
+    const cur = levels[view.level], oth = levels[isA ? link.j + 1 : link.j];
+    const pc = isA ? link.pa : link.pb, po = isA ? link.pb : link.pa;
+    const k = view.k * cur.t / oth.t;
+    const o = {
+      level: isA ? link.j + 1 : link.j, k,
+      tx: pc.x * view.k + view.tx - po.x * k,
+      ty: pc.y * view.k + view.ty - po.y * k
+    };
+    // Same rules as the main view: cover the screen (or stay inside it while smaller than it)
+    // and keep the newest photos pinned to the bottom, so no gap opens at any edge. Not for the
+    // hand-over into the face: it already covers, and nudging would misalign the shared photos.
+    if (link.bridged) return o;
+    if (o.level === maxLevel && overlay && target && k >= 1) {
+      const b = faceBounds(k);
+      o.tx = clamp(o.tx, b.x0, b.x1); o.ty = clamp(o.ty, b.y0, b.y1);
+    } else {
+      const spare = W - W * k;
+      o.tx = spare < 0 ? clamp(o.tx, spare, 0) : clamp(o.tx, 0, spare);
+      o.ty = clamp(o.ty, Math.min(0, H - bottomInset - contentEnd(o.level) * k), 0);
+    }
+    return o;
+  }
+
+  // On the face level the face keeps filling the screen while it shrinks: no other photos
+  // creep in at the edges until it's fully zoomed out.
+  function faceBounds(k) {
+    k = Math.max(1, k);
+    const t = levels[maxLevel].t, C = settings.maxCols;
+    const top = topInset + (N / C - mosaicRows) * t, bottom = topInset + (N / C) * t;
+    const y0 = H - bottomInset - bottom * k, y1 = -top * k;
+    return { x0: W - W * k, x1: 0, y0, y1: Math.max(y0, y1) };
+  }
+  function onFace() {
+    if (view.level !== maxLevel) return false;
+    const b = faceBounds(view.k), slack = levels[maxLevel].t * view.k;
+    return view.ty >= b.y0 - slack && view.ty <= b.y1 + slack;
+  }
+  function keepFaceOnScreen() {
+    if (view.k < 1) { // overshoot past the whole face: shrink towards the bottom centre
+      view.tx = (W - W * view.k) / 2;
+      view.ty = H - bottomInset - contentEnd(maxLevel) * view.k;
+      return;
+    }
+    const b = faceBounds(view.k);
+    view.tx = clamp(view.tx, b.x0, b.x1);
+    view.ty = clamp(view.ty, b.y0, b.y1);
+  }
+
+  // Where the last row ends, in content coordinates.
+  const contentEnd = (li) => topInset + rowsOf(li) * levels[li].t;
+  const atBottom = () => contentEnd(view.level) * view.k + view.ty <= H - bottomInset + 2;
+  // While zooming, the newest photos stay pinned to the bottom (and the oldest to the top):
+  // no empty space opens up under the last row.
+  function keepEndsOnScreen() {
+    view.ty = clamp(view.ty, Math.min(0, H - bottomInset - contentEnd(view.level) * view.k), 0);
+    // and never drift off the sides: fill the width when bigger than it, stay inside when smaller
+    const spare = W - W * view.k;
+    view.tx = spare < 0 ? clamp(view.tx, spare, 0) : clamp(view.tx, 0, spare);
+  }
+
+  // Hand the view over to the other level of the link (nothing moves on screen).
+  function commitOther() {
+    const o = otherView();
+    view.level = o.level; view.k = o.k; view.tx = o.tx; view.ty = o.ty;
+  }
+
+  // After the view changed during a pinch: start, continue or finish a morph.
+  function updateMorph(m) {
+    for (let n = 0; n < levels.length; n++) {
+      const eff = effSize(), cur = view.level;
+      if (cur < maxLevel && eff < zone(cur).hi) {          // heading to smaller tiles
+        if (!link || link.j !== cur) makeLink(cur, m);
+        if (progress(cur, eff) >= 1) { commitOther(); continue; }
+        return;
+      }
+      if (cur > 0 && eff > zone(cur - 1).lo) {             // heading to bigger tiles
+        if (!link || link.j !== cur - 1) makeLink(cur - 1, m);
+        if (progress(cur - 1, eff) <= 0) { commitOther(); continue; }
+        return;
+      }
+      return;
+    }
   }
 
   function animateTo(to, dur = 260) {
@@ -593,30 +847,35 @@
 
   // After a pinch: snap to the level nearest the current tile size.
   // While magnified on the mosaic, the view must stay inside the content.
-  function magnifiedBounds(k) {
-    return { x0: W - W * k, y0: H - contentH(maxLevel) * k };
-  }
-
-  // How far you can magnify the face before it turns back into the previous level.
-  const faceZoomMax = () => levels[maxLevel - 1].t / levels[maxLevel].t;
-
   function settleMagnified() {
-    const b = magnifiedBounds(view.k);
-    animateTo({ k: view.k, tx: clamp(view.tx, b.x0, 0), ty: clamp(view.ty, b.y0, 0) }, 200);
+    const b = onFace() ? faceBounds(view.k)
+      : { x0: W - W * view.k, x1: 0, y0: H - contentH(maxLevel) * view.k, y1: 0 };
+    animateTo({ k: view.k, tx: clamp(view.tx, b.x0, b.x1), ty: clamp(view.ty, b.y0, b.y1) }, 200);
   }
 
   function settle(m) {
-    // On the face level you can stop anywhere between fully zoomed out and nearly the previous
-    // level's size (where pinching out enters the face): the in-between stage, face big and cropped.
-    if (view.level === maxLevel && view.k > 1.08 && view.k < faceZoomMax() * 0.9) { settleMagnified(); return; }
-    const eff = levels[view.level].t * view.k;
-    let best = 0;
-    levels.forEach((L, j) => { if (Math.abs(Math.log(L.t / eff)) < Math.abs(Math.log(levels[best].t / eff))) best = j; });
-    switchLevel(best, m);
-    if (best === maxLevel && view.k > 1.08) { settleMagnified(); return; }
+    const z = morphAt();
+    if (z) {
+      // let go mid-morph: finish towards whichever level is closer
+      const toB = z.p >= 0.5, target = toB ? z.j + 1 : z.j;
+      if (view.level !== target) commitOther();
+      const faceStage = toB && target === maxLevel;
+      const k = faceStage ? zone(z.j).lo / levels[maxLevel].t : 1;
+      const c = { x: (m.x - view.tx) / view.k, y: (m.y - view.ty) / view.k };
+      if (faceStage) {
+        const b = faceBounds(k);
+        animateTo({ k, tx: clamp(m.x - c.x * k, b.x0, b.x1), ty: clamp(m.y - c.y * k, b.y0, b.y1) }, 300);
+      } else {
+        animateTo({ k: 1, tx: 0, ty: clamp(m.y - c.y, minTy(target), 0) }, 300);
+      }
+      return;
+    }
+    // On the face level you can stop anywhere between fully zoomed out and the end of the
+    // morph: the in-between stage, face big and partly cropped.
+    if (view.level === maxLevel && view.k > 1.08) { settleMagnified(); return; }
     const cy = (m.y - view.ty) / view.k;
-    let ty = clamp(m.y - cy, minTy(best), 0);
-    if (best === maxLevel) ty = minTy(best); // full zoom-out always lands on the whole face
+    let ty = clamp(m.y - cy, minTy(view.level), 0);
+    if (onFace()) { const b = faceBounds(1); ty = clamp(m.y - cy, b.y0, b.y1); }
     animateTo({ k: 1, tx: 0, ty });
   }
 
@@ -629,7 +888,7 @@
 
   function startPinch() {
     const m = mid();
-    pinch = { d0: spread(), k0: view.k, c: { x: (m.x - view.tx) / view.k, y: (m.y - view.ty) / view.k } };
+    pinch = { d0: spread(), k0: view.k, c: { x: (m.x - view.tx) / view.k, y: (m.y - view.ty) / view.k }, face: onFace() };
     drag = null; fling = null; anim = null;
   }
 
@@ -637,7 +896,7 @@
     wake();
     canvas.setPointerCapture(e.pointerId);
     pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pts.size === 2) startPinch();
+    if (pts.size === 2) { if (!morphAt()) link = null; startPinch(); }
     else if (pts.size === 1) {
       fling = null;
       if (anim) { anim = null; }
@@ -651,34 +910,25 @@
     if (pinch && pts.size >= 2) {
       const m = mid();
       let k = pinch.k0 * spread() / pinch.d0;
-      // Live reflow when pinching out (and in, except on the mosaic level, where pinching in magnifies the face).
-      const eff = levels[view.level].t * k;
-      const next = levels[view.level + 1], prev = levels[view.level - 1];
+      // a little rubber band past the biggest tiles and past the whole face
+      if (view.level === 0 && k > 1.6) k = 1.6 + (k - 1.6) * 0.3;
+      if (view.level === maxLevel && k < 1) k = 1 - (1 - k) * 0.08; // past the whole face: barely gives
       view.k = k;
       view.tx = m.x - pinch.c.x * k;
       view.ty = m.y - pinch.c.y * k;
-      // Into the face level as soon as you pinch out a little, so it starts big and grows into view.
-      const outAt = view.level + 1 === maxLevel ? levels[view.level].t * 0.88 : next && Math.sqrt(levels[view.level].t * next.t);
-      if (next && eff < outAt) { switchLevel(view.level + 1, m); startPinch(); }
-      else if (prev && view.level !== maxLevel && eff > Math.sqrt(levels[view.level].t * prev.t)) { switchLevel(view.level - 1, m); startPinch(); }
-      else {
-        // limits: a little rubber band past the smallest and largest sizes
-        const lo = view.level === maxLevel ? 0.85 : 0.5, hi = view.level === maxLevel ? faceZoomMax() * 1.2 : 1.6;
-        if (k < lo || k > hi) {
-          const kk = k < lo ? lo - (lo - k) * 0.3 : hi + (k - hi) * 0.3;
-          view.k = kk;
-          view.tx = m.x - pinch.c.x * kk;
-          view.ty = m.y - pinch.c.y * kk;
-        }
-      }
+      if (pinch.face) keepFaceOnScreen();
+      else keepEndsOnScreen();
+      const before = view.level;
+      updateMorph(m);
+      if (view.level !== before) startPinch(); // re-base the gesture on the new level
       requestDraw();
     } else if (drag) {
       const dy = e.clientY - drag.y0;
       if (Math.abs(dy) > 6 || Math.abs(e.clientX - drag.x0) > 6) drag.moved = true;
       if (view.k > 1.01) { // magnified face: pan in both directions
-        const b = magnifiedBounds(view.k);
-        view.tx = clamp(drag.tx0 + e.clientX - drag.x0, b.x0, 0);
-        view.ty = clamp(drag.ty0 + dy, b.y0, 0);
+        const b = faceBounds(view.k);
+        view.tx = clamp(drag.tx0 + e.clientX - drag.x0, b.x0, b.x1);
+        view.ty = clamp(drag.ty0 + dy, b.y0, b.y1);
         requestDraw();
         return;
       }
@@ -730,6 +980,7 @@
   // down, and shrinks back into the thumbnail when let go far enough.
   const viewer = $('#viewer'), viewerImg = $('#viewerImg'), viewerBg = $('#viewerBg');
   let viewerUrl = null, vs = null; // { cell, fit }
+  let viewing = null;              // id of the photo open in the viewer
   const xf = (x, y, s) => `translate(${x}px, ${y}px) scale(${s})`;
   const EASE = 'cubic-bezier(.2, .8, .2, 1)';
 
@@ -747,7 +998,8 @@
   async function openViewer(m) {
     if (view.k !== 1 && view.level !== maxLevel) return; // on the face you can tap while zoomed in
     const { i } = cellAt(m);
-    const p = photos[assign[i]];
+    const p = photos[photoAt(view.level, i)];
+    viewing = p.id;
     if (viewerUrl) URL.revokeObjectURL(viewerUrl);
     viewerUrl = typeof p.full === 'string' ? null : URL.createObjectURL(p.full);
     viewerImg.src = viewerUrl || p.full;
@@ -817,14 +1069,26 @@
   // ---------- Header: count tells, name check, settings ----------
   const subtitle = $('#subtitle');
   let peeking = false;
+  // Under "Library": the dates of the photos on screen, like Photos ("Nov 7–18, 2026").
+  // The tell is the newest date: today = face ready, yesterday = listening, 2 days ago = mic off.
+  const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  function dateRange() {
+    if (!N || !levels.length) return '';
+    const L = levels[view.level], t = L.t, k = view.k;
+    const r0 = clamp(Math.floor((-view.ty / k - topInset) / t), 0, rowsOf(view.level) - 1);
+    const r1 = clamp(Math.floor(((H - bottomInset - view.ty) / k - topInset) / t), 0, rowsOf(view.level) - 1);
+    const shift = ready ? 0 : wantListen ? 1 : 2;
+    const day = (i) => { const d = new Date(); d.setHours(12, 0, 0, 0); d.setDate(d.getDate() - shift - daysAgo[i]); return d; };
+    const a = day(Math.min(N - 1, r0 * L.cols)), b = day(Math.min(N - 1, r1 * L.cols + L.cols - 1));
+    const md = (d) => MONTHS[d.getMonth()] + ' ' + d.getDate();
+    if (a.getFullYear() !== b.getFullYear()) return `${md(a)}, ${a.getFullYear()} – ${md(b)}, ${b.getFullYear()}`;
+    if (a.getMonth() !== b.getMonth()) return `${md(a)} – ${md(b)}, ${b.getFullYear()}`;
+    if (a.getDate() !== b.getDate()) return `${md(a)}–${b.getDate()}, ${b.getFullYear()}`;
+    return `${md(b)}, ${b.getFullYear()}`;
+  }
   function updateSubtitle() {
-    if (peeking) {
-      subtitle.textContent = target ? (ready ? target.name : target.name + '…') : '—';
-      return;
-    }
-    // Tells: "Items" = mic is listening, "Photos" = it isn't. Count + 1 = mosaic ready.
-    const n = N + (ready ? 1 : 0);
-    subtitle.textContent = n.toLocaleString('en-US') + (listening ? ' Items' : ' Photos');
+    const text = peeking ? (target ? (ready ? target.name : target.name + '…') : '—') : dateRange();
+    if (subtitle.textContent !== text) subtitle.textContent = text;
   }
 
   const titleHit = $('#titleHit');
@@ -1140,7 +1404,7 @@
   async function reloadAll() {
     await loadLibrary();
     buildCells();
-    view.level = 0; view.k = 1; view.tx = 0; view.ty = minTy(0);
+    view.level = START; view.k = 1; view.tx = 0; view.ty = minTy(START);
     requestDraw();
   }
 
@@ -1197,12 +1461,13 @@
     settings.maxCols = clamp(settings.maxCols + d, 24, 60);
     saveSettings(); syncSettingsUI();
     measure(); buildCells();
-    view.level = 0; view.k = 1; view.tx = 0; view.ty = minTy(0);
+    view.level = START; view.k = 1; view.tx = 0; view.ty = minTy(START);
     requestDraw();
   }
   $('#colsMinus').addEventListener('click', () => changeCols(-2));
   $('#colsPlus').addEventListener('click', () => changeCols(2));
   $('#tint').addEventListener('input', (e) => {
+    faceCache = null;
     settings.tint = e.target.value / 100;
     saveSettings(); syncSettingsUI(); requestDraw();
   });
@@ -1231,7 +1496,7 @@
     measure();
     await loadLibrary();
     buildCells();
-    view.ty = minTy(0); // Photos opens on the newest photos, at the bottom
+    view.level = START; view.ty = minTy(START); // Photos opens 5 across, on the newest photos at the bottom
     requestDraw();
     micState();
     detector(); // load the face finder now, so the first name builds quickly
@@ -1257,5 +1522,17 @@
     const pinnedAt = pinned.map((p) => { const k = assign.indexOf(p, start) - start; return [k % C, Math.floor(k / C)]; });
     return { photos: photos.length, groups: groupCount, window: repeatWindow(), closestRepeat: closest, pinnedAt, mosaicRows };
   }
-  window.mosaic = { stats, settings, buildCells, measure, useName, findPerson, candidates, view, levels: () => levels, switchLevel, settle };
+  // Which photo each level shows at screen point (x, y) during a morph (testing aid).
+  function probe(x, y) {
+    const at = (v) => {
+      const L = levels[v.level], cx = (x - v.tx) / v.k, cy = (y - v.ty) / v.k;
+      const col = Math.floor(cx / L.t), row = Math.floor((cy - topInset) / L.t);
+      if (col < 0 || col >= L.cols || row < 0) return null;
+      const i = row * L.cols + col;
+      return i < N ? photos[photoAt(v.level, i)].id : null;
+    };
+    const z = morphAt();
+    return z ? { cur: at(view), other: at(otherView()) } : { cur: at(view) };
+  }
+  window.mosaic = { viewing: () => viewing, probe, stats, settings, buildCells, measure, useName, findPerson, candidates, view, levels: () => levels, settle, morphAt: () => morphAt(), link: () => link };
 })();
