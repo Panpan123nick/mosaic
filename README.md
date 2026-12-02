@@ -37,8 +37,9 @@ Settings → Pages → deploy from `main`, root. Then on the iPhone open
   settings → Start listening, or close and reopen the app.
 - Press and hold **Library**: the subtitle shows the name it heard. Keep holding 2 s: settings.
 - Backup: tap the search button, type the name, press Search.
-- Pinch out to the smallest tiles: the face appears. A small pinch-in on the face
-  magnifies it (the face stays); pinch further to go back to normal.
+- Pinch out: on the last pinch the face grows into view, big and cropped at first, then
+  whole (you can stop halfway). A pinch-in on the face magnifies it (the face stays);
+  pinch further to go back to the normal grid.
 - Tap a photo to open it (grows from its thumbnail); swipe down to close it. On the face,
   tap the tip of the nose to open your must-include photo.
 - No photo, or look-alike of it, repeats within ~100 grid positions (fewer with a small library).

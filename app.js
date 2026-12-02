@@ -7,10 +7,11 @@
 
   // ---------- Settings ----------
   const KEY = 'mosaic.settings.v1';
-  const DEFAULTS = { maxCols: 40, tint: 0.6, seed: (Math.random() * 1e9) | 0 };
-  let settings = { ...DEFAULTS };
-  try { settings = { ...DEFAULTS, ...JSON.parse(localStorage.getItem(KEY) || '{}') }; } catch (_) {}
+  const DEFAULTS = { maxCols: 50, tint: 0.6, seed: (Math.random() * 1e9) | 0, v: 2 };
+  let settings = { ...DEFAULTS }, saved = {};
+  try { saved = JSON.parse(localStorage.getItem(KEY) || '{}'); settings = { ...DEFAULTS, ...saved }; } catch (_) {}
   const saveSettings = () => { try { localStorage.setItem(KEY, JSON.stringify(settings)); } catch (_) {} };
+  if (saved.maxCols && saved.v !== 2) { settings.maxCols = DEFAULTS.maxCols; settings.v = 2; } // new default face resolution
   saveSettings(); // keeps the random seed, so the library looks the same every launch
 
   function rng(seed) { // mulberry32
@@ -269,6 +270,8 @@
   let assign = new Int32Array(0);   // cell → photo index
   let tint = [];                    // cell → 'rgb()' or null
   let target = null;                // { name, desc, src, image }
+  let overlay = null;               // the face at high resolution, laid faintly over the mosaic
+  let noseIndex = -1;               // grid cell at the tip of the nose
   let ready = false;
 
   function safeInsets() {
@@ -288,7 +291,8 @@
     const [st, sb] = safeInsets();
     topInset = st + 92;
     bottomInset = sb + 78;
-    const cols = [3, 5, 9, 15, 25].filter((c) => c < settings.maxCols - 4);
+    // The step before the face is a smooth zoom (see settle), not another reflow.
+    const cols = [3, 5, 9, 15].filter((c) => c < settings.maxCols / 2.5);
     cols.push(settings.maxCols);
     levels = cols.map((c) => ({ cols: c, t: W / c }));
     maxLevel = levels.length - 1;
@@ -338,8 +342,9 @@
   function buildMosaic(image, face) {
     const C = settings.maxCols, R = mosaicRows, start = N - C * R;
     // A blurred copy fills the frame first, so any edge the photo doesn't reach blends in.
+    const S = 12; // pixels per cell in the high-resolution face
     const big = document.createElement('canvas');
-    big.width = C * 4; big.height = R * 4;
+    big.width = C * S; big.height = R * S;
     const bg = big.getContext('2d');
     const BW = big.width, BH = big.height, iw = image.naturalWidth, ih = image.naturalHeight;
     bg.imageSmoothingQuality = 'high';
@@ -356,18 +361,26 @@
       const y0 = clamp(face.originY + face.height / 2 - ch * 0.34, 0, ih - ch);
       const s = BW / cw;
       bg.drawImage(image, -x0 * s, -y0 * s, iw * s, ih * s);
-      nose = [(face.originX + face.width / 2 - x0) * s / 4, (face.originY + face.height * 0.62 - y0) * s / 4];
+      nose = [(face.originX + face.width / 2 - x0) * s / S, (face.originY + face.height * 0.62 - y0) * s / S];
     } else {
       // No face found: fill the width (or ~62% of the height), a little above centre.
       const s = Math.max(BW / iw, 0.62 * BH / ih);
       const dw = iw * s, dh = ih * s;
       bg.drawImage(image, (BW - dw) / 2, Math.max(0, BH * 0.44 - dh / 2), dw, dh);
     }
+    overlay = big;
+    noseIndex = start + clamp(Math.round(nose[1]), 0, R - 1) * C + clamp(Math.round(nose[0]), 0, C - 1);
+    // Average colour per cell, in two steps so every pixel counts.
+    const half = document.createElement('canvas');
+    half.width = C * 3; half.height = R * 3;
+    const hg = half.getContext('2d');
+    hg.imageSmoothingQuality = 'high';
+    hg.drawImage(big, 0, 0, half.width, half.height);
     const small = document.createElement('canvas');
     small.width = C; small.height = R;
     const sg = small.getContext('2d', { willReadFrequently: true });
     sg.imageSmoothingQuality = 'high';
-    sg.drawImage(big, 0, 0, C, R);
+    sg.drawImage(half, 0, 0, C, R);
     const px = sg.getImageData(0, 0, C, R).data;
 
     // Closest average colour, but never a photo used within the last WIN positions:
@@ -405,10 +418,11 @@
 
   // Colour wash over each tile: strong when the tiles are tiny (the face reads),
   // faint when they are big (they look like ordinary photos).
+  // One smooth curve over tile size, so the colour builds up gradually as you zoom out.
   function tintAlpha(T) {
     const tMin = levels[maxLevel].t, tBig = W / 6;
     const x = clamp(Math.log(tBig / T) / Math.log(tBig / tMin), 0, 1);
-    return settings.tint * (0.15 + 0.85 * x * x);
+    return settings.tint * (0.12 + 0.88 * Math.pow(x, 1.6));
   }
 
   // ---------- Drawing ----------
@@ -470,8 +484,10 @@
     const c1 = Math.min(cols - 1, Math.floor((W - tx) / k / t));
     const gap = T > 60 ? 4 / 3 : T > 20 ? 2 / 3 : T > 14 ? 1 / dpr : 0;
     const small = T * dpr < 110;
-    // On the face level the wash stays strong even when magnified, so the face never dissolves.
-    const a = (li === maxLevel ? settings.tint * (1 - 0.3 * clamp((k - 1) / 3, 0, 1)) : tintAlpha(T)) * alpha;
+    // On the face level the face photo itself is laid over the tiles (finer detail than the
+    // tiles alone); the wash never drops below half strength there, so the face doesn't dissolve.
+    const face = li === maxLevel && overlay && target;
+    const a = (face ? Math.max(tintAlpha(T), settings.tint * 0.55) : tintAlpha(T)) * alpha;
     for (let r = r0; r <= r1; r++) {
       const y = (topInset + r * t) * k + ty;
       for (let c = c0; c <= c1; c++) {
@@ -482,12 +498,17 @@
         ctx.globalAlpha = alpha;
         if (small || p.img.complete === false) ctx.drawImage(atlas, p.ax, p.ay, ATLAS, ATLAS, x, y, T - gap, T - gap);
         else ctx.drawImage(p.img, x, y, T - gap, T - gap);
-        if (tint[i] && a > 0) {
+        if (tint[i] && a > 0 && !face) {
           ctx.globalAlpha = a;
           ctx.fillStyle = tint[i];
           ctx.fillRect(x, y, T - gap, T - gap);
         }
       }
+    }
+    if (face && a > 0) {
+      const C = settings.maxCols, startRow = N / C - mosaicRows;
+      ctx.globalAlpha = a;
+      ctx.drawImage(overlay, tx, (topInset + startRow * t) * k + ty, C * t * k, mosaicRows * t * k);
     }
   }
 
@@ -503,7 +524,10 @@
   // Reflow into another level, keeping the photo under m where it is on screen.
   function switchLevel(li, m) {
     if (li === view.level) return;
-    const { i, fx, fy } = cellAt(m);
+    let { i, fx, fy } = cellAt(m);
+    // Zooming out into the face: start with the face centred under the fingers, so it
+    // grows into view as you keep pinching.
+    if (li === maxLevel && view.level < li && noseIndex >= 0 && target) { i = noseIndex; fx = fy = 0.5; }
     const eff = levels[view.level].t * view.k;
     fade = { level: view.level, k: view.k, tx: view.tx, ty: view.ty, alpha: 1, t0: performance.now() };
     const L = levels[li];
@@ -529,21 +553,26 @@
     return { x0: W - W * k, y0: H - contentH(maxLevel) * k };
   }
 
+  // How far you can magnify the face before it turns back into the previous level.
+  const faceZoomMax = () => levels[maxLevel - 1].t / levels[maxLevel].t;
+
+  function settleMagnified() {
+    const b = magnifiedBounds(view.k);
+    animateTo({ k: view.k, tx: clamp(view.tx, b.x0, 0), ty: clamp(view.ty, b.y0, 0) }, 200);
+  }
+
   function settle(m) {
-    // A small pinch-in on the face just magnifies it, so people can inspect the photos.
-    if (view.level === maxLevel && view.k > 1.1 && view.k < 4.5) {
-      const b = magnifiedBounds(view.k);
-      animateTo({ k: view.k, tx: clamp(view.tx, b.x0, 0), ty: clamp(view.ty, b.y0, 0) }, 200);
-      return;
-    }
+    // On the face level you can stop anywhere between fully zoomed out and nearly the previous
+    // level's size (where pinching out enters the face): the in-between stage, face big and cropped.
+    if (view.level === maxLevel && view.k > 1.08 && view.k < faceZoomMax() * 0.9) { settleMagnified(); return; }
     const eff = levels[view.level].t * view.k;
     let best = 0;
     levels.forEach((L, j) => { if (Math.abs(Math.log(L.t / eff)) < Math.abs(Math.log(levels[best].t / eff))) best = j; });
-    const entering = best === maxLevel && view.level !== maxLevel;
     switchLevel(best, m);
+    if (best === maxLevel && view.k > 1.08) { settleMagnified(); return; }
     const cy = (m.y - view.ty) / view.k;
     let ty = clamp(m.y - cy, minTy(best), 0);
-    if (entering || best === maxLevel) ty = minTy(best); // full zoom-out always lands on the mosaic
+    if (best === maxLevel) ty = minTy(best); // full zoom-out always lands on the whole face
     animateTo({ k: 1, tx: 0, ty });
   }
 
@@ -584,11 +613,13 @@
       view.k = k;
       view.tx = m.x - pinch.c.x * k;
       view.ty = m.y - pinch.c.y * k;
-      if (next && eff < Math.sqrt(levels[view.level].t * next.t)) { switchLevel(view.level + 1, m); startPinch(); }
+      // Into the face level as soon as you pinch out a little, so it starts big and grows into view.
+      const outAt = view.level + 1 === maxLevel ? levels[view.level].t * 0.88 : next && Math.sqrt(levels[view.level].t * next.t);
+      if (next && eff < outAt) { switchLevel(view.level + 1, m); startPinch(); }
       else if (prev && view.level !== maxLevel && eff > Math.sqrt(levels[view.level].t * prev.t)) { switchLevel(view.level - 1, m); startPinch(); }
       else {
         // limits: a little rubber band past the smallest and largest sizes
-        const lo = view.level === maxLevel ? 0.85 : 0.5, hi = view.level === maxLevel ? 5 : 1.6;
+        const lo = view.level === maxLevel ? 0.85 : 0.5, hi = view.level === maxLevel ? faceZoomMax() * 1.2 : 1.6;
         if (k < lo || k > hi) {
           const kk = k < lo ? lo - (lo - k) * 0.3 : hi + (k - hi) * 0.3;
           view.k = kk;
