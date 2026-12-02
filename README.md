@@ -21,7 +21,8 @@ Settings → Pages → deploy from `main`, root. Then on the iPhone open
 1. Open the app, hold **Library** for 2 seconds → settings.
 2. **Add photos**: drag-select a batch (200–300 works; the iPhone picker struggles with more).
    Repeat as many times as you like. Each batch is compared with what's already kept, and the
-   400 most varied of everything you've added stay (look-alikes like bursts are skipped).
+   1,000 most varied of everything you've added stay (look-alikes like bursts are skipped).
+   A full library takes roughly 200 MB on the phone.
    - **Add must-include photos** (up to 12), e.g. you with a friend who'll be watching.
      They sit at the tip of the nose in the face.
    - **Set joke photo**: a photo with a tiny person in it; it sits bottom-right, for the
@@ -42,7 +43,8 @@ Settings → Pages → deploy from `main`, root. Then on the iPhone open
   pinch further to go back to the normal grid.
 - Tap a photo to open it (grows from its thumbnail); swipe down to close it. On the face,
   tap the tip of the nose to open your must-include photo.
-- No photo, or look-alike of it, repeats within ~100 grid positions (fewer with a small library).
+- No photo, or look-alike of it, repeats within 60% of the library size in grid positions
+  (1,000 photos: 600 positions, 12 rows even at the smallest tiles).
 
 ## Known limits
 - Needs internet during the show (name lookup and photo come from Wikipedia).

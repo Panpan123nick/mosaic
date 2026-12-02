@@ -24,9 +24,9 @@
   }
 
   // ---------- Photo store (IndexedDB) ----------
-  // Each record: { id, thumb: Blob (400px square), full: Blob (≤1080px), avg: [r,g,b],
+  // Each record: { id, mini: Blob (96px square), thumb: Blob (400px square), full: Blob (≤1080px), avg: [r,g,b],
   //   kind: 'auto' (picked for colour), 'pinned' (must-include, sits at the nose) or 'joke' }
-  const THUMB = 400, FULL = 1080, AUTO_KEEP = 400, MAX_PINNED = 12;
+  const THUMB = 400, FULL = 1080, AUTO_KEEP = 1000, MAX_PINNED = 12;
   let dbp = null;
   function db() {
     if (!dbp) dbp = new Promise((res, rej) => {
@@ -93,6 +93,15 @@
   const bits = (v) => { v -= (v >>> 1) & 0x55555555; v = (v & 0x33333333) + ((v >>> 2) & 0x33333333); return (((v + (v >>> 4)) & 0xF0F0F0F) * 0x1010101) >>> 24; };
   const lookAlike = (a, b, limit = 8) => bits(a[0] ^ b[0]) + bits(a[1] ^ b[1]) <= limit;
 
+  function miniCanvas(src) {
+    const c = document.createElement('canvas');
+    c.width = c.height = ATLAS;
+    const g = c.getContext('2d');
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(src, 0, 0, ATLAS, ATLAS);
+    return c;
+  }
+
   async function blobToRecord(blob) {
     const url = URL.createObjectURL(blob);
     try {
@@ -105,7 +114,7 @@
       const fc = document.createElement('canvas');
       fc.width = Math.round(w * f); fc.height = Math.round(h * f);
       fc.getContext('2d').drawImage(im, 0, 0, fc.width, fc.height);
-      return { thumb: await canvasBlob(tc), full: await canvasBlob(fc), avg: averageColor(tc) };
+      return { mini: await canvasBlob(miniCanvas(tc)), thumb: await canvasBlob(tc), full: await canvasBlob(fc), avg: averageColor(tc) };
     } finally {
       URL.revokeObjectURL(url);
     }
@@ -189,12 +198,35 @@
 
   // ---------- Library in memory ----------
   // photos[i] = { img (thumb), avg, full (Blob or url), ax, ay (atlas slot) }
-  const ATLAS = 96, ATLAS_COLS = 16;
+  const ATLAS = 96, ATLAS_COLS = 32; // 1,024 photos fit in 3072×3072
   let photos = [];
   let atlas = null;
   let jokeIndex = -1;
   let pinned = [];   // photo indices of must-include photos
   let groupCount = 0; // number of distinct-looking photos
+
+  // 400px thumbnails for big tiles, loaded on demand; only the most recent 150 are kept,
+  // so a 1,000-photo library doesn't exhaust the iPhone's memory.
+  const thumbsLoaded = new Map(); // photo → true, oldest first
+  function thumbFor(p) {
+    if (!p.thumb) return p.img; // placeholder colours
+    if (p.img) {
+      thumbsLoaded.delete(p); thumbsLoaded.set(p, true);
+      return p.img.complete ? p.img : null;
+    }
+    p.url = URL.createObjectURL(p.thumb);
+    p.img = new Image();
+    p.img.onload = requestDraw;
+    p.img.src = p.url;
+    thumbsLoaded.set(p, true);
+    if (thumbsLoaded.size > 150) {
+      const old = thumbsLoaded.keys().next().value;
+      thumbsLoaded.delete(old);
+      URL.revokeObjectURL(old.url);
+      old.img = null; old.url = null;
+    }
+    return null;
+  }
 
   function placeholderPhotos(n) {
     // Used only until real photos are loaded, so the app still runs.
@@ -221,14 +253,23 @@
     let recs = [];
     try { recs = await dbAll(); } catch (_) {}
     for (const p of photos) if (p.url) URL.revokeObjectURL(p.url);
+    thumbsLoaded.clear();
     const list = [];
     jokeIndex = -1;
+    // Only the small copies are decoded now; the 400px thumbnails load when they're on screen.
     await Promise.all(recs.map(async (rec) => {
-      const url = URL.createObjectURL(rec.thumb);
       try {
-        const img = await loadImg(url);
-        list.push({ id: rec.id, img, url, avg: rec.avg, full: rec.full, kind: rec.kind || (rec.joke ? 'joke' : 'auto') });
-      } catch (_) { URL.revokeObjectURL(url); }
+        if (!rec.mini) { // saved before small copies existed: make one once
+          const tu = URL.createObjectURL(rec.thumb);
+          try { rec.mini = await canvasBlob(miniCanvas(await loadImg(tu))); } finally { URL.revokeObjectURL(tu); }
+          dbPut(rec).catch(() => {});
+        }
+        const url = URL.createObjectURL(rec.mini);
+        try {
+          const mini = await loadImg(url);
+          list.push({ id: rec.id, mini, img: null, thumb: rec.thumb, avg: rec.avg, full: rec.full, kind: rec.kind || (rec.joke ? 'joke' : 'auto') });
+        } finally { URL.revokeObjectURL(url); }
+      } catch (_) {}
     }));
     list.sort((a, b) => a.id - b.id);
     photos = list.length ? list : placeholderPhotos(80);
@@ -243,8 +284,10 @@
     photos.forEach((p, i) => {
       p.ax = (i % ATLAS_COLS) * ATLAS;
       p.ay = Math.floor(i / ATLAS_COLS) * ATLAS;
-      const s = p.img.naturalWidth || p.img.width, t = p.img.naturalHeight || p.img.height, m = Math.min(s, t);
-      g.drawImage(p.img, (s - m) / 2, (t - m) / 2, m, m, p.ax, p.ay, ATLAS, ATLAS);
+      const src = p.mini || p.img;
+      const s = src.naturalWidth || src.width, t = src.naturalHeight || src.height, m = Math.min(s, t);
+      g.drawImage(src, (s - m) / 2, (t - m) / 2, m, m, p.ax, p.ay, ATLAS, ATLAS);
+      p.mini = null;
     });
     // Look-alike photos share a group; spacing rules treat a group as one photo.
     photos.forEach((p) => { const sig = signature(atlas, p.ax, p.ay, ATLAS, ATLAS); p.hash = sig.hash; p.busy = sig.busy; });
@@ -326,14 +369,14 @@
     updateSubtitle();
   }
 
-  // Minimum gap (in grid positions) between two uses of the same-looking photo.
-  // 100 = more than two full rows even at the smallest tiles; less with a small library.
   // Must-include and joke photos only appear at their own spots, never placed automatically.
   function reservedGroups() {
     const g = new Set([...pinned, jokeIndex].filter((i) => i >= 0).map((i) => photos[i].group));
     return g.size < groupCount ? g : new Set(); // tiny library: don't reserve everything
   }
-  const repeatWindow = () => Math.max(1, Math.min(100, Math.floor(groupCount * 0.6)));
+  // Minimum gap (in grid positions) between two uses of the same-looking photo: 60% of the
+  // library, so 1,000 photos = 600 positions (12 rows even at the smallest tiles).
+  const repeatWindow = () => Math.max(1, Math.floor(groupCount * 0.6));
   const rowsOf = (li) => Math.ceil(N / levels[li].cols);
   const contentH = (li) => topInset + rowsOf(li) * levels[li].t + bottomInset;
   const minTy = (li) => Math.min(0, H - contentH(li));
@@ -496,8 +539,9 @@
         const x = c * t * k + tx;
         const p = photos[assign[i]];
         ctx.globalAlpha = alpha;
-        if (small || p.img.complete === false) ctx.drawImage(atlas, p.ax, p.ay, ATLAS, ATLAS, x, y, T - gap, T - gap);
-        else ctx.drawImage(p.img, x, y, T - gap, T - gap);
+        const im = small ? null : thumbFor(p);
+        if (im) ctx.drawImage(im, x, y, T - gap, T - gap);
+        else ctx.drawImage(atlas, p.ax, p.ay, ATLAS, ATLAS, x, y, T - gap, T - gap);
         if (tint[i] && a > 0 && !face) {
           ctx.globalAlpha = a;
           ctx.fillStyle = tint[i];
