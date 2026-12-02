@@ -19,9 +19,9 @@ Settings → Pages → deploy from `main`, root. Then on the iPhone open
 
 ## First-time setup on the phone
 1. Open the app, hold **Library** for 2 seconds → settings.
-2. **Choose photos**: in the picker, drag your finger across the grid to select lots
-   (500, 1,000+). The app looks at all of them and keeps the 400 most varied in colour
-   and brightness, skipping look-alikes (bursts, duplicates). Choosing again replaces that set.
+2. **Add photos**: drag-select a batch (200–300 works; the iPhone picker struggles with more).
+   Repeat as many times as you like. Each batch is compared with what's already kept, and the
+   400 most varied of everything you've added stay (look-alikes like bursts are skipped).
    - **Add must-include photos** (up to 12), e.g. you with a friend who'll be watching.
      They sit at the tip of the nose in the face.
    - **Set joke photo**: a photo with a tiny person in it; it sits bottom-right, for the

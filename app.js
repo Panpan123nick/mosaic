@@ -90,7 +90,7 @@
     return h;
   }
   const bits = (v) => { v -= (v >>> 1) & 0x55555555; v = (v & 0x33333333) + ((v >>> 2) & 0x33333333); return (((v + (v >>> 4)) & 0xF0F0F0F) * 0x1010101) >>> 24; };
-  const lookAlike = (a, b) => bits(a[0] ^ b[0]) + bits(a[1] ^ b[1]) <= 8;
+  const lookAlike = (a, b, limit = 8) => bits(a[0] ^ b[0]) + bits(a[1] ^ b[1]) <= limit;
 
   async function blobToRecord(blob) {
     const url = URL.createObjectURL(blob);
@@ -110,21 +110,13 @@
     }
   }
 
-  // Quick look at one photo: average colour and how busy it is (0 = flat, 1 = very busy).
-  async function scanPhoto(file) {
-    let src;
-    try { src = await createImageBitmap(file, { resizeWidth: 24, resizeHeight: 24, resizeQuality: 'low' }); }
-    catch (_) {
-      const url = URL.createObjectURL(file);
-      try { src = await loadImg(url); } finally { URL.revokeObjectURL(url); }
-    }
+  // Colour signature of a square region of a picture: average colour, how busy it is
+  // (0 = flat, 1 = very busy) and its look-alike hash.
+  function signature(src, sx, sy, sw, sh) {
     const c = document.createElement('canvas');
     c.width = c.height = 12;
     const g = c.getContext('2d', { willReadFrequently: true });
-    const w = src.naturalWidth || src.width, h = src.naturalHeight || src.height, m = Math.min(w, h);
-    g.drawImage(src, (w - m) / 2, (h - m) / 2, m, m, 0, 0, 12, 12);
-    const hash = dHash(src, (w - m) / 2, (h - m) / 2, m, m);
-    if (src.close) src.close();
+    g.drawImage(src, sx, sy, sw, sh, 0, 0, 12, 12);
     const d = g.getImageData(0, 0, 12, 12).data;
     let r = 0, gg = 0, b = 0, l2 = 0;
     for (let i = 0; i < d.length; i += 4) {
@@ -134,7 +126,28 @@
     }
     const n = d.length / 4;
     const avg = [r / n, gg / n, b / n], lum = 0.3 * avg[0] + 0.59 * avg[1] + 0.11 * avg[2];
-    return { avg, hash, busy: clamp(Math.sqrt(Math.max(0, l2 / n - lum * lum)) / 70, 0, 1) };
+    return { avg, hash: dHash(src, sx, sy, sw, sh), busy: clamp(Math.sqrt(Math.max(0, l2 / n - lum * lum)) / 70, 0, 1) };
+  }
+
+  // Quick look at one photo file, without keeping it.
+  async function scanPhoto(file) {
+    let src;
+    // Width only, so the aspect ratio is kept; big enough to crop a 96px square from.
+    try { src = await createImageBitmap(file, { resizeWidth: 256, resizeQuality: 'medium' }); }
+    catch (_) {
+      const url = URL.createObjectURL(file);
+      try { src = await loadImg(url); } finally { URL.revokeObjectURL(url); }
+    }
+    // Same centre square at the same size as the saved photos' small copies, so the
+    // look-alike check recognises a photo that is already in the library.
+    const w = src.naturalWidth || src.width, h = src.naturalHeight || src.height, m = Math.min(w, h);
+    const sq = document.createElement('canvas');
+    sq.width = sq.height = ATLAS;
+    const g = sq.getContext('2d');
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(src, (w - m) / 2, (h - m) / 2, m, m, 0, 0, ATLAS, ATLAS);
+    if (src.close) src.close();
+    return signature(sq, 0, 0, ATLAS, ATLAS);
   }
 
   function toLab([r, g, b]) {
@@ -233,7 +246,8 @@
       g.drawImage(p.img, (s - m) / 2, (t - m) / 2, m, m, p.ax, p.ay, ATLAS, ATLAS);
     });
     // Look-alike photos share a group; spacing rules treat a group as one photo.
-    const hashes = photos.map((p) => dHash(atlas, p.ax, p.ay, ATLAS, ATLAS));
+    photos.forEach((p) => { const sig = signature(atlas, p.ax, p.ay, ATLAS, ATLAS); p.hash = sig.hash; p.busy = sig.busy; });
+    const hashes = photos.map((p) => p.hash);
     const root = photos.map((_, i) => i);
     const find = (i) => (root[i] === i ? i : (root[i] = find(root[i])));
     for (let i = 0; i < photos.length; i++)
@@ -982,8 +996,8 @@
     const real = photos.length && photos[0].id !== undefined;
     const auto = photos.filter((p) => p.kind === 'auto').length;
     $('#libInfo').textContent = real
-      ? `${auto} photos, ${pinned.length} must-include${jokeIndex >= 0 ? ', joke photo set' : ''}.`
-      : 'No photos yet. Showing placeholder colours. Tap "Choose photos" and select as many as you like.';
+      ? `${auto} photos kept${settings.seen > auto ? ` (best of ${settings.seen} looked at)` : ''}, ${pinned.length} must-include${jokeIndex >= 0 ? ', joke photo set' : ''}.`
+      : 'No photos yet. Showing placeholder colours. Tap "Add photos" and select a batch (200–300 at a time works).';
   }
 
   function syncPerson() {
@@ -1016,8 +1030,8 @@
     await reloadAll();
   }
 
-  // Choose photos: look at every selected photo, keep the AUTO_KEEP most varied,
-  // and replace the previous auto-picked set (must-include and joke photos stay).
+  // Add photos in batches: each batch is compared with the photos already kept, and the
+  // AUTO_KEEP most varied of everything seen so far stay. Must-include and joke photos aren't touched.
   async function choosePhotos(files) {
     const prog = $('#libProgress');
     const scans = [];
@@ -1026,12 +1040,27 @@
       if (i % 5 === 0) prog.textContent = `Looking at your photos… ${i + 1}/${files.length}`;
     }
     if (!scans.length) { prog.textContent = 'No photos could be read.'; return; }
-    const keep = pickDiverse(scans, AUTO_KEEP).map((i) => scans[i].file);
-    for (const p of photos) if (p.kind === 'auto' && p.id !== undefined) await dbDel(p.id);
-    prog.textContent = `Keeping the best ${keep.length} of ${scans.length}…`;
-    await addBlobs(keep.map((f) => () => f), 'auto');
-    prog.textContent = `Kept the ${keep.length} most varied of ${scans.length} photos.`;
+    const kept = photos.filter((p) => p.kind === 'auto' && p.id !== undefined)
+      .map((p) => ({ id: p.id, avg: p.avg, hash: p.hash, busy: p.busy }));
+    // Photos already in the library (or look-alikes of them) are skipped, not re-added.
+    const sameColour = (a, b) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]) < 24;
+    const fresh = scans.filter((x) => !photos.some((p) => p.id !== undefined && lookAlike(p.hash, x.hash, 12) && sameColour(p.avg, x.avg)));
+    const already = scans.length - fresh.length;
+    scans.length = 0; scans.push(...fresh);
+    const all = kept.concat(scans);
+    const chosen = new Set(pickDiverse(all, AUTO_KEEP));
+    const drop = kept.filter((_, i) => !chosen.has(i));
+    const add = scans.filter((_, i) => chosen.has(kept.length + i)).map((x) => x.file);
+    for (const p of drop) await dbDel(p.id);
+    settings.seen = (settings.seen || kept.length) + scans.length;
+    const total = scans.length + already;
+    saveSettings();
+    prog.textContent = `Saving ${add.length} new photos…`;
+    await addBlobs(add.map((f) => () => f), 'auto');
+    prog.textContent = `Done: ${add.length} of these ${total} made the cut` +
+      (already ? ` (${already} were already in).` : '.') + ' Add another batch any time.';
   }
+
 
   async function reloadAll() {
     await loadLibrary();
@@ -1075,6 +1104,7 @@
   $('#clearLib').addEventListener('click', async () => {
     if (!confirm('Remove all photos from this app? (Your real camera roll is not touched.)')) return;
     await dbClear();
+    settings.seen = 0; saveSettings();
     $('#libProgress').textContent = 'Cleared.';
     await reloadAll();
   });
