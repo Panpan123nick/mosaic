@@ -49,7 +49,7 @@
 </nav>
 
 <!-- Full-screen photo viewer -->
-<div id="viewer" hidden><img id="viewerImg" alt=""></div>
+<div id="viewer" hidden><div id="viewerBg"></div><img id="viewerImg" alt=""></div>
 
 <!-- Search screen: the silent backup for entering the name -->
 <div id="search" hidden>
@@ -74,7 +74,11 @@
       <h2>Camera roll</h2>
       <p class="muted" id="libInfo"></p>
       <div class="col">
-        <label class="btn">Add photos from camera roll<input type="file" id="addPhotos" accept="image/*" multiple hidden></label>
+        <label class="btn">Choose photos (select lots, it keeps the best 400)<input type="file" id="addPhotos" accept="image/*" multiple hidden></label>
+        <div class="seg">
+          <label class="btn grow">Add must-include photos (at the nose)<input type="file" id="pinPhotos" accept="image/*" multiple hidden></label>
+          <button id="clearPinned">Clear</button>
+        </div>
         <label class="btn">Set joke photo (bottom-right)<input type="file" id="jokePhoto" accept="image/*" hidden></label>
         <div class="seg">
           <button id="samples">Load 150 sample photos</button>
@@ -115,11 +119,12 @@
       <h2>Cheat sheet</h2>
       <ul>
         <li>Tap the screen once after opening the app: that starts the microphone (iPhone needs one tap).</li>
-        <li>Subtitle says "Items": listening. Says "Photos": the mic is off or failed.</li>
-        <li>The count goes up by one when the mosaic for the latest name is ready.</li>
+        <li>Subtitle says "Items": listening. Says "Photos": the mic is off.</li>
+        <li>When it catches a name it builds the face, adds one to the count, and switches the mic off (so the orange dot goes away). To listen again: Start listening here, or close and reopen the app.</li>
         <li>Press and hold "Library": the subtitle shows the name it heard. Keep holding 2 seconds: this screen.</li>
-        <li>Backup: tap the search button, type the name, press Search.</li>
+        <li>Backup: tap the search button, type the name, press Search. This also switches the mic off.</li>
         <li>Pinch out until the photos are tiny: the face appears at the last level.</li>
+        <li>Pinch in a little on the face to magnify it. Must-include photos sit at the tip of the nose: tap one to open it full screen. Swipe down to close a photo.</li>
       </ul>
     </section>
 

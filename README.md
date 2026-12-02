@@ -19,24 +19,34 @@ Settings → Pages → deploy from `main`, root. Then on the iPhone open
 
 ## First-time setup on the phone
 1. Open the app, hold **Library** for 2 seconds → settings.
-2. **Add photos from camera roll**: pick 150–400 of your own photos (more = better
-   colour matching). Optionally set a **joke photo** (it sits bottom-right, for the
-   "that's him walking" gag).
+2. **Choose photos**: in the picker, drag your finger across the grid to select lots
+   (500, 1,000+). The app looks at all of them and keeps the 400 most varied in colour
+   and brightness, skipping look-alikes (bursts, duplicates). Choosing again replaces that set.
+   - **Add must-include photos** (up to 12), e.g. you with a friend who'll be watching.
+     They sit at the tip of the nose in the face.
+   - **Set joke photo**: a photo with a tiny person in it; it sits bottom-right, for the
+     "that's him walking" gag.
 3. Type a name in **Type a name to test** to check the mosaic, then pinch out.
 4. Check **Listening** says "Listening" and that names you say show up in the log.
 
 ## Performer controls
 - Tap the screen once after opening: starts the mic and keeps the screen awake.
-- Subtitle "… Items" = listening. "… Photos" = mic off or failed.
-- The count goes up by one when the mosaic for the latest name is ready.
+- Subtitle "… Items" = listening. "… Photos" = mic off.
+- When it catches a name: the face is built, the count goes up by one, and the mic
+  switches off so the orange dot is gone before you lift the phone. To listen again:
+  settings → Start listening, or close and reopen the app.
 - Press and hold **Library**: the subtitle shows the name it heard. Keep holding 2 s: settings.
 - Backup: tap the search button, type the name, press Search.
 - Pinch out to the smallest tiles: the face appears. A small pinch-in on the face
   magnifies it (the face stays); pinch further to go back to normal.
+- Tap a photo to open it (grows from its thumbnail); swipe down to close it. On the face,
+  tap the tip of the nose to open your must-include photo.
+- No photo, or look-alike of it, repeats within ~100 grid positions (fewer with a small library).
 
 ## Known limits
 - Needs internet during the show (name lookup and photo come from Wikipedia).
-- iPhone shows an orange microphone dot at the top while listening.
+- iPhone shows an orange microphone dot while listening; it can't be hidden, which is why
+  the mic switches itself off once it has the name.
 - The last person heard wins. Avoid naming celebrities in your own patter after theirs.
 - Photo quality depends on the person's Wikipedia photo: most are clean portraits,
   some are distant or side-on and give a weaker face.

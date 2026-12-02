@@ -23,8 +23,9 @@
   }
 
   // ---------- Photo store (IndexedDB) ----------
-  // Each record: { id, thumb: Blob (400px square), full: Blob (≤1080px), avg: [r,g,b], joke?: true }
-  const THUMB = 400, FULL = 1080, MAX_PHOTOS = 400;
+  // Each record: { id, thumb: Blob (400px square), full: Blob (≤1080px), avg: [r,g,b],
+  //   kind: 'auto' (picked for colour), 'pinned' (must-include, sits at the nose) or 'joke' }
+  const THUMB = 400, FULL = 1080, AUTO_KEEP = 400, MAX_PINNED = 12;
   let dbp = null;
   function db() {
     if (!dbp) dbp = new Promise((res, rej) => {
@@ -72,6 +73,25 @@
     return [r / n, gg / n, b / n];
   }
 
+  // 64-bit "difference hash" of a picture: near-identical photos (bursts, the same shot
+  // saved twice) get nearly the same bits. Returned as two 32-bit numbers.
+  function dHash(src, sx = 0, sy = 0, sw, sh) {
+    const c = document.createElement('canvas');
+    c.width = 9; c.height = 8;
+    const g = c.getContext('2d', { willReadFrequently: true });
+    g.drawImage(src, sx, sy, sw || src.naturalWidth || src.width, sh || src.naturalHeight || src.height, 0, 0, 9, 8);
+    const d = g.getImageData(0, 0, 9, 8).data;
+    const lum = (i) => 0.3 * d[i * 4] + 0.59 * d[i * 4 + 1] + 0.11 * d[i * 4 + 2];
+    const h = [0, 0];
+    for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) {
+      const bit = y * 8 + x;
+      if (lum(y * 9 + x) > lum(y * 9 + x + 1)) h[bit >> 5] |= 1 << (bit & 31);
+    }
+    return h;
+  }
+  const bits = (v) => { v -= (v >>> 1) & 0x55555555; v = (v & 0x33333333) + ((v >>> 2) & 0x33333333); return (((v + (v >>> 4)) & 0xF0F0F0F) * 0x1010101) >>> 24; };
+  const lookAlike = (a, b) => bits(a[0] ^ b[0]) + bits(a[1] ^ b[1]) <= 8;
+
   async function blobToRecord(blob) {
     const url = URL.createObjectURL(blob);
     try {
@@ -90,12 +110,77 @@
     }
   }
 
+  // Quick look at one photo: average colour and how busy it is (0 = flat, 1 = very busy).
+  async function scanPhoto(file) {
+    let src;
+    try { src = await createImageBitmap(file, { resizeWidth: 24, resizeHeight: 24, resizeQuality: 'low' }); }
+    catch (_) {
+      const url = URL.createObjectURL(file);
+      try { src = await loadImg(url); } finally { URL.revokeObjectURL(url); }
+    }
+    const c = document.createElement('canvas');
+    c.width = c.height = 12;
+    const g = c.getContext('2d', { willReadFrequently: true });
+    const w = src.naturalWidth || src.width, h = src.naturalHeight || src.height, m = Math.min(w, h);
+    g.drawImage(src, (w - m) / 2, (h - m) / 2, m, m, 0, 0, 12, 12);
+    const hash = dHash(src, (w - m) / 2, (h - m) / 2, m, m);
+    if (src.close) src.close();
+    const d = g.getImageData(0, 0, 12, 12).data;
+    let r = 0, gg = 0, b = 0, l2 = 0;
+    for (let i = 0; i < d.length; i += 4) {
+      r += d[i]; gg += d[i + 1]; b += d[i + 2];
+      const l = 0.3 * d[i] + 0.59 * d[i + 1] + 0.11 * d[i + 2];
+      l2 += l * l;
+    }
+    const n = d.length / 4;
+    const avg = [r / n, gg / n, b / n], lum = 0.3 * avg[0] + 0.59 * avg[1] + 0.11 * avg[2];
+    return { avg, hash, busy: clamp(Math.sqrt(Math.max(0, l2 / n - lum * lum)) / 70, 0, 1) };
+  }
+
+  function toLab([r, g, b]) {
+    const f = (v) => { v /= 255; return v > 0.04045 ? Math.pow((v + 0.055) / 1.055, 2.4) : v / 12.92; };
+    const R = f(r), G = f(g), B = f(b);
+    const x = (R * 0.4124 + G * 0.3576 + B * 0.1805) / 0.95047, y = R * 0.2126 + G * 0.7152 + B * 0.0722, z = (R * 0.0193 + G * 0.1192 + B * 0.9505) / 1.08883;
+    const h = (t) => t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116;
+    return [116 * h(y) - 16, 500 * (h(x) - h(y)), 200 * (h(y) - h(z))];
+  }
+
+  // Pick `keep` photos that cover the widest spread of colours and brightness (farthest-point
+  // sampling in Lab). Busy photos count as a bit closer to the rest, so calmer ones win ties:
+  // they read better as single "pixels" of the face.
+  function pickDiverse(scans, keep) {
+    const lab = scans.map((s) => toLab(s.avg));
+    const dist = (a, b) => Math.hypot((a[0] - b[0]) * 1.5, a[1] - b[1], a[2] - b[2]);
+    const near = new Float64Array(scans.length).fill(Infinity);
+    const chosen = [];
+    let next = 0; // start from the darkest photo
+    lab.forEach((l, i) => { if (l[0] < lab[next][0]) next = i; });
+    while (chosen.length < keep) {
+      chosen.push(next);
+      near[next] = -1;
+      // drop look-alikes of the one just kept (burst shots, duplicates)
+      for (let i = 0; i < lab.length; i++) if (near[i] >= 0 && lookAlike(scans[i].hash, scans[next].hash)) near[i] = -1;
+      let best = -1, bestScore = -1;
+      for (let i = 0; i < lab.length; i++) {
+        if (near[i] < 0) continue;
+        near[i] = Math.min(near[i], dist(lab[i], lab[next]));
+        const score = near[i] * (1 - 0.35 * scans[i].busy);
+        if (score > bestScore) { bestScore = score; best = i; }
+      }
+      if (best < 0) break;
+      next = best;
+    }
+    return chosen;
+  }
+
   // ---------- Library in memory ----------
   // photos[i] = { img (thumb), avg, full (Blob or url), ax, ay (atlas slot) }
   const ATLAS = 96, ATLAS_COLS = 16;
   let photos = [];
   let atlas = null;
   let jokeIndex = -1;
+  let pinned = [];   // photo indices of must-include photos
+  let groupCount = 0; // number of distinct-looking photos
 
   function placeholderPhotos(n) {
     // Used only until real photos are loaded, so the app still runs.
@@ -128,12 +213,13 @@
       const url = URL.createObjectURL(rec.thumb);
       try {
         const img = await loadImg(url);
-        list.push({ id: rec.id, img, url, avg: rec.avg, full: rec.full, joke: !!rec.joke });
+        list.push({ id: rec.id, img, url, avg: rec.avg, full: rec.full, kind: rec.kind || (rec.joke ? 'joke' : 'auto') });
       } catch (_) { URL.revokeObjectURL(url); }
     }));
     list.sort((a, b) => a.id - b.id);
     photos = list.length ? list : placeholderPhotos(80);
-    jokeIndex = photos.findIndex((p) => p.joke);
+    jokeIndex = photos.findIndex((p) => p.kind === 'joke');
+    pinned = photos.map((p, i) => (p.kind === 'pinned' ? i : -1)).filter((i) => i >= 0);
     // Small copies of every photo in one canvas, for drawing tiny tiles fast.
     atlas = document.createElement('canvas');
     atlas.width = ATLAS * ATLAS_COLS;
@@ -146,6 +232,16 @@
       const s = p.img.naturalWidth || p.img.width, t = p.img.naturalHeight || p.img.height, m = Math.min(s, t);
       g.drawImage(p.img, (s - m) / 2, (t - m) / 2, m, m, p.ax, p.ay, ATLAS, ATLAS);
     });
+    // Look-alike photos share a group; spacing rules treat a group as one photo.
+    const hashes = photos.map((p) => dHash(atlas, p.ax, p.ay, ATLAS, ATLAS));
+    const root = photos.map((_, i) => i);
+    const find = (i) => (root[i] === i ? i : (root[i] = find(root[i])));
+    for (let i = 0; i < photos.length; i++)
+      for (let j = i + 1; j < photos.length; j++)
+        if (lookAlike(hashes[i], hashes[j])) root[find(j)] = find(i);
+    const ids = new Map();
+    photos.forEach((p, i) => { const r = find(i); if (!ids.has(r)) ids.set(r, ids.size); p.group = ids.get(r); });
+    groupCount = ids.size;
     libInfo();
   }
 
@@ -192,14 +288,19 @@
     N = settings.maxCols * (mosaicRows + extraRows);
     assign = new Int32Array(N);
     tint = new Array(N).fill(null);
-    // No photo repeats within WIN positions, so you never see a duplicate on screen at normal zoom.
-    const r = rng(settings.seed), P = photos.length, win = repeatWindow();
-    const last = new Float64Array(P).fill(-Infinity);
+    // No photo (or look-alike) repeats within WIN positions, so you never see a duplicate nearby.
+    const r = rng(settings.seed), P = photos.length, win = repeatWindow(), skip = reservedGroups();
+    const last = new Float64Array(groupCount).fill(-Infinity);
+    skip.forEach((g) => { last[g] = Infinity; }); // never "free" again
     for (let i = 0; i < N; i++) {
       let p, tries = 0;
-      do { p = Math.floor(r() * P); } while (i - last[p] <= win && ++tries < 50);
+      do { p = Math.floor(r() * P); } while (i - last[photos[p].group] <= win && ++tries < 60);
+      if (tries >= 60) { // fall back to the photo whose group was used longest ago
+        p = -1;
+        for (let q = 0; q < P; q++) if (!skip.has(photos[q].group) && (p < 0 || last[photos[q].group] < last[photos[p].group])) p = q;
+      }
       assign[i] = p;
-      last[p] = i;
+      last[photos[p].group] = i;
     }
     if (jokeIndex >= 0) assign[N - 1] = jokeIndex;
     ready = false;
@@ -207,7 +308,14 @@
     updateSubtitle();
   }
 
-  const repeatWindow = () => Math.min(48, Math.floor(photos.length * 0.45));
+  // Minimum gap (in grid positions) between two uses of the same-looking photo.
+  // 100 = more than two full rows even at the smallest tiles; less with a small library.
+  // Must-include and joke photos only appear at their own spots, never placed automatically.
+  function reservedGroups() {
+    const g = new Set([...pinned, jokeIndex].filter((i) => i >= 0).map((i) => photos[i].group));
+    return g.size < groupCount ? g : new Set(); // tiny library: don't reserve everything
+  }
+  const repeatWindow = () => Math.max(1, Math.min(100, Math.floor(groupCount * 0.6)));
   const rowsOf = (li) => Math.ceil(N / levels[li].cols);
   const contentH = (li) => topInset + rowsOf(li) * levels[li].t + bottomInset;
   const minTy = (li) => Math.min(0, H - contentH(li));
@@ -225,6 +333,7 @@
     bg.filter = 'blur(' + Math.round(BW / 14) + 'px) brightness(.8)';
     bg.drawImage(image, (BW - iw * sc) / 2, (BH - ih * sc) / 2, iw * sc, ih * sc);
     bg.filter = 'contrast(1.12) saturate(1.1)';
+    let nose = [C / 2, R * 0.4]; // cell where the must-include photos go
     if (face) {
       // Head and shoulders: the frame is ~2.2 face-widths wide, face centre at 34% from the top,
       // shrunk and shifted to stay inside the photo so no hard photo edge shows.
@@ -233,6 +342,7 @@
       const y0 = clamp(face.originY + face.height / 2 - ch * 0.34, 0, ih - ch);
       const s = BW / cw;
       bg.drawImage(image, -x0 * s, -y0 * s, iw * s, ih * s);
+      nose = [(face.originX + face.width / 2 - x0) * s / 4, (face.originY + face.height * 0.62 - y0) * s / 4];
     } else {
       // No face found: fill the width (or ~62% of the height), a little above centre.
       const s = Math.max(BW / iw, 0.62 * BH / ih);
@@ -248,16 +358,17 @@
 
     // Closest average colour, but never a photo used within the last WIN positions:
     // the colour wash fixes the rest, and no duplicates show up when zoomed in.
-    const P = photos.length, win = repeatWindow();
-    const last = new Float64Array(P).fill(-Infinity);
-    for (let i = Math.max(0, start - win); i < start; i++) last[assign[i]] = i;
+    const P = photos.length, win = repeatWindow(), skip = reservedGroups();
+    const last = new Float64Array(groupCount).fill(-Infinity);
+    for (let i = Math.max(0, start - win); i < start; i++) last[photos[assign[i]].group] = i;
+    skip.forEach((g) => { last[g] = Infinity; });
     for (let k = 0; k < C * R; k++) {
       const i = start + k;
       const r = px[k * 4], g = px[k * 4 + 1], b = px[k * 4 + 2];
       const rm = (r + 128) / 256; // "redmean" colour distance
       let pick = -1, bestD = Infinity;
       for (let p = 0; p < P; p++) {
-        if (i - last[p] <= win) continue;
+        if (i - last[photos[p].group] <= win) continue;
         const a = photos[p].avg;
         const dr = r - a[0], dg = g - a[1], db = b - a[2];
         const d = (2 + rm) * dr * dr + 4 * dg * dg + (3 - rm) * db * db;
@@ -265,9 +376,15 @@
       }
       if (pick < 0) pick = assign[i];
       assign[i] = pick;
-      last[pick] = i;
+      last[photos[pick].group] = i;
       tint[i] = `rgb(${r},${g},${b})`;
     }
+    // Must-include photos: tip of the nose first, then spaced out around it.
+    const SPOTS = [[0, 0], [-2, -1], [2, -1], [0, 2], [-3, 2], [3, 2], [-2, -4], [2, -4], [0, -3], [-4, 0], [4, 0], [0, 4]];
+    pinned.forEach((p, j) => {
+      const col = clamp(Math.round(nose[0] + SPOTS[j][0]), 0, C - 1), row = clamp(Math.round(nose[1] + SPOTS[j][1]), 0, R - 1);
+      assign[start + row * C + col] = p;
+    });
     if (jokeIndex >= 0) assign[N - 1] = jokeIndex;
     requestDraw();
   }
@@ -520,18 +637,93 @@
   );
 
   // ---------- Photo viewer ----------
-  const viewer = $('#viewer'), viewerImg = $('#viewerImg');
-  let viewerUrl = null;
-  function openViewer(m) {
-    if (view.k !== 1) return;
+  // Like Photos: the picture grows out of its thumbnail, follows your finger when you drag it
+  // down, and shrinks back into the thumbnail when let go far enough.
+  const viewer = $('#viewer'), viewerImg = $('#viewerImg'), viewerBg = $('#viewerBg');
+  let viewerUrl = null, vs = null; // { cell, fit }
+  const xf = (x, y, s) => `translate(${x}px, ${y}px) scale(${s})`;
+  const EASE = 'cubic-bezier(.2, .8, .2, 1)';
+
+  // Image rect (fit) placed over another rect, the way a square thumbnail crops it.
+  function overRect(r) {
+    const s = Math.max(r.w / vs.fit.w, r.h / vs.fit.h);
+    return { x: r.x + r.w / 2 - vs.fit.w * s / 2, y: r.y + r.h / 2 - vs.fit.h * s / 2, s };
+  }
+  function cellRect(i) {
+    const L = levels[view.level], T = L.t * view.k;
+    const col = i % L.cols, row = Math.floor(i / L.cols);
+    return { x: col * T + view.tx, y: (topInset + row * L.t) * view.k + view.ty, w: T, h: T };
+  }
+
+  async function openViewer(m) {
+    if (view.k !== 1 && view.level !== maxLevel) return; // on the face you can tap while zoomed in
     const { i } = cellAt(m);
     const p = photos[assign[i]];
     if (viewerUrl) URL.revokeObjectURL(viewerUrl);
     viewerUrl = typeof p.full === 'string' ? null : URL.createObjectURL(p.full);
     viewerImg.src = viewerUrl || p.full;
+    try { await viewerImg.decode(); } catch (_) {}
+    const iw = viewerImg.naturalWidth || 1, ih = viewerImg.naturalHeight || 1, s = Math.min(W / iw, H / ih);
+    vs = { cell: cellRect(i), fit: { w: iw * s, h: ih * s, x: (W - iw * s) / 2, y: (H - ih * s) / 2 } };
+    viewerImg.style.width = vs.fit.w + 'px';
+    viewerImg.style.height = vs.fit.h + 'px';
+    viewerImg.style.transform = xf(vs.fit.x, vs.fit.y, 1);
+    viewerBg.style.opacity = 1;
     viewer.hidden = false;
+    const a = overRect(vs.cell);
+    viewerImg.animate([{ transform: xf(a.x, a.y, a.s) }, { transform: xf(vs.fit.x, vs.fit.y, 1) }], { duration: 300, easing: EASE });
+    viewerBg.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 250, easing: 'ease-out' });
   }
-  viewer.addEventListener('click', () => { viewer.hidden = true; });
+
+  function closeViewer(fromT, fromBg) {
+    const c = vs.cell, onScreen = c.x + c.w > 0 && c.x < W && c.y + c.h > 0 && c.y < H;
+    const to = onScreen ? overRect(c) : { x: vs.fit.x, y: H, s: 0.6 };
+    const dur = 280;
+    viewerImg.animate([{ transform: fromT }, { transform: xf(to.x, to.y, to.s) }], { duration: dur, easing: EASE, fill: 'forwards' });
+    const fade = viewerBg.animate([{ opacity: fromBg }, { opacity: 0 }], { duration: dur, easing: 'ease-out', fill: 'forwards' });
+    fade.onfinish = () => {
+      viewer.hidden = true;
+      viewerImg.getAnimations().forEach((x) => x.cancel());
+      viewerBg.getAnimations().forEach((x) => x.cancel());
+    };
+  }
+
+  let vdrag = null;
+  viewer.addEventListener('pointerdown', (e) => {
+    if (vdrag || !vs) return;
+    viewer.setPointerCapture(e.pointerId);
+    vdrag = { id: e.pointerId, x0: e.clientX, y0: e.clientY, t: performance.now(), hist: [[performance.now(), e.clientY]], dx: 0, dy: 0 };
+  });
+  viewer.addEventListener('pointermove', (e) => {
+    if (!vdrag || e.pointerId !== vdrag.id) return;
+    vdrag.dx = e.clientX - vdrag.x0;
+    vdrag.dy = e.clientY - vdrag.y0;
+    vdrag.hist.push([performance.now(), e.clientY]);
+    if (vdrag.hist.length > 5) vdrag.hist.shift();
+    const dy = vdrag.dy > 0 ? vdrag.dy : vdrag.dy * 0.25; // dragging up barely moves it
+    const p = clamp(dy / (H * 0.6), 0, 1), s = 1 - 0.4 * p;
+    // shrink around the finger so the photo stays under it
+    const fx = vdrag.x0 - vs.fit.x, fy = vdrag.y0 - vs.fit.y;
+    viewerImg.style.transform = xf(vs.fit.x + vdrag.dx + fx * (1 - s), vs.fit.y + dy + fy * (1 - s), s);
+    viewerBg.style.opacity = 1 - clamp(dy / (H * 0.35), 0, 1);
+  });
+  function viewerUp(e) {
+    if (!vdrag || e.pointerId !== vdrag.id) return;
+    const d = vdrag;
+    vdrag = null;
+    const h = d.hist, a = h[0], b = h[h.length - 1];
+    const v = b[0] - a[0] > 0 ? (b[1] - a[1]) / (b[0] - a[0]) : 0;
+    const cur = viewerImg.style.transform, bg = parseFloat(viewerBg.style.opacity || '1');
+    if (d.dy > 110 || (d.dy > 20 && v > 0.5)) { closeViewer(cur, bg); return; }
+    // not far enough: spring back
+    const back = xf(vs.fit.x, vs.fit.y, 1);
+    viewerImg.style.transform = back;
+    viewerBg.style.opacity = 1;
+    viewerImg.animate([{ transform: cur }, { transform: back }], { duration: 250, easing: EASE });
+    viewerBg.animate([{ opacity: bg }, { opacity: 1 }], { duration: 250 });
+  }
+  viewer.addEventListener('pointerup', viewerUp);
+  viewer.addEventListener('pointercancel', viewerUp);
 
   // ---------- Header: count tells, name check, settings ----------
   const subtitle = $('#subtitle');
@@ -674,8 +866,15 @@
   async function handleHeard(text) {
     log('heard: ' + text);
     for (const c of candidates(text)) {
-      if (await useName(c, true)) return;
+      if (await useName(c, true)) { micOffAfterName(); return; }
     }
+  }
+  // Once a name is in, the mic goes off so the iPhone's orange mic dot is gone before the reveal.
+  function micOffAfterName() {
+    if (!wantListen && !listening) return;
+    stopListening();
+    log('mic off (name caught)');
+    micState(); updateSubtitle();
   }
 
   // ---------- Listening ----------
@@ -753,7 +952,7 @@
     e.preventDefault();
     const q = searchInput.value.trim();
     closeSearch();
-    if (q) useName(q, false);
+    if (q) { micOffAfterName(); useName(q, false); }
   });
 
   // ---------- Settings screen ----------
@@ -781,9 +980,10 @@
 
   function libInfo() {
     const real = photos.length && photos[0].id !== undefined;
+    const auto = photos.filter((p) => p.kind === 'auto').length;
     $('#libInfo').textContent = real
-      ? `${photos.length} photos loaded${jokeIndex >= 0 ? ', joke photo set' : ''}.`
-      : 'No photos yet. Showing placeholder colours. Add 150–400 of your own photos for the real look.';
+      ? `${auto} photos, ${pinned.length} must-include${jokeIndex >= 0 ? ', joke photo set' : ''}.`
+      : 'No photos yet. Showing placeholder colours. Tap "Choose photos" and select as many as you like.';
   }
 
   function syncPerson() {
@@ -799,23 +999,38 @@
     micState(); syncPerson(); libInfo();
   }
 
-  async function addBlobs(blobs, opts = {}) {
+  // Save photos as records of one kind. `blobs` are functions returning a Blob (so downloads happen one at a time).
+  async function addBlobs(blobs, kind) {
     const prog = $('#libProgress');
-    let have = 0;
-    try { have = (await dbAll()).length; } catch (_) {}
     let done = 0;
     for (const b of blobs) {
-      if (!opts.joke && have + done >= MAX_PHOTOS) { prog.textContent = `Stopped at ${MAX_PHOTOS} photos.`; break; }
       try {
         const rec = await blobToRecord(await b());
-        if (opts.joke) rec.joke = true;
+        rec.kind = kind;
         await dbPut(rec);
         done++;
-        prog.textContent = `Adding photos… ${done}/${blobs.length}`;
+        prog.textContent = `Saving photos… ${done}/${blobs.length}`;
       } catch (err) { prog.textContent = 'Skipped one: ' + err.message; }
     }
-    prog.textContent = `Added ${done} photo${done === 1 ? '' : 's'}.`;
+    prog.textContent = `Saved ${done} photo${done === 1 ? '' : 's'}.`;
     await reloadAll();
+  }
+
+  // Choose photos: look at every selected photo, keep the AUTO_KEEP most varied,
+  // and replace the previous auto-picked set (must-include and joke photos stay).
+  async function choosePhotos(files) {
+    const prog = $('#libProgress');
+    const scans = [];
+    for (let i = 0; i < files.length; i++) {
+      try { scans.push({ file: files[i], ...(await scanPhoto(files[i])) }); } catch (_) {}
+      if (i % 5 === 0) prog.textContent = `Looking at your photos… ${i + 1}/${files.length}`;
+    }
+    if (!scans.length) { prog.textContent = 'No photos could be read.'; return; }
+    const keep = pickDiverse(scans, AUTO_KEEP).map((i) => scans[i].file);
+    for (const p of photos) if (p.kind === 'auto' && p.id !== undefined) await dbDel(p.id);
+    prog.textContent = `Keeping the best ${keep.length} of ${scans.length}…`;
+    await addBlobs(keep.map((f) => () => f), 'auto');
+    prog.textContent = `Kept the ${keep.length} most varied of ${scans.length} photos.`;
   }
 
   async function reloadAll() {
@@ -828,14 +1043,26 @@
   $('#addPhotos').addEventListener('change', (e) => {
     const files = [...e.target.files];
     e.target.value = '';
-    addBlobs(files.map((f) => () => f));
+    if (files.length) choosePhotos(files);
+  });
+  $('#pinPhotos').addEventListener('change', (e) => {
+    const files = [...e.target.files];
+    e.target.value = '';
+    const room = MAX_PINNED - pinned.length;
+    if (files.length > room) $('#libProgress').textContent = `Only ${MAX_PINNED} must-include photos fit; using the first ${Math.max(0, room)}.`;
+    if (room > 0) addBlobs(files.slice(0, room).map((f) => () => f), 'pinned');
+  });
+  $('#clearPinned').addEventListener('click', async () => {
+    for (const p of photos) if (p.kind === 'pinned' && p.id !== undefined) await dbDel(p.id);
+    $('#libProgress').textContent = 'Must-include photos removed.';
+    await reloadAll();
   });
   $('#jokePhoto').addEventListener('change', async (e) => {
     const f = e.target.files[0];
     e.target.value = '';
     if (!f) return;
-    for (const p of photos) if (p.joke && p.id !== undefined) await dbDel(p.id);
-    addBlobs([() => f], { joke: true });
+    for (const p of photos) if (p.kind === 'joke' && p.id !== undefined) await dbDel(p.id);
+    addBlobs([() => f], 'joke');
   });
   $('#samples').addEventListener('click', () => {
     const base = Date.now() % 100000;
@@ -843,7 +1070,7 @@
       const r = await fetch(`https://picsum.photos/seed/mosaic${base + i}/900/1200`);
       if (!r.ok) throw new Error('download failed');
       return r.blob();
-    }));
+    }), 'auto');
   });
   $('#clearLib').addEventListener('click', async () => {
     if (!confirm('Remove all photos from this app? (Your real camera roll is not touched.)')) return;
@@ -912,5 +1139,18 @@
   }
 
   // For testing from the browser console.
-  window.mosaic = { settings, buildCells, measure, useName, findPerson, candidates, view, levels: () => levels, switchLevel, settle };
+  // closestRepeat: smallest gap between two uses of look-alike photos anywhere in the grid.
+  function stats() {
+    const lastAt = new Map();
+    let closest = Infinity;
+    for (let i = 0; i < N; i++) {
+      const g = photos[assign[i]].group;
+      if (lastAt.has(g)) closest = Math.min(closest, i - lastAt.get(g));
+      lastAt.set(g, i);
+    }
+    const C = settings.maxCols, start = N - C * mosaicRows;
+    const pinnedAt = pinned.map((p) => { const k = assign.indexOf(p, start) - start; return [k % C, Math.floor(k / C)]; });
+    return { photos: photos.length, groups: groupCount, window: repeatWindow(), closestRepeat: closest, pinnedAt, mosaicRows };
+  }
+  window.mosaic = { stats, settings, buildCells, measure, useName, findPerson, candidates, view, levels: () => levels, switchLevel, settle };
 })();

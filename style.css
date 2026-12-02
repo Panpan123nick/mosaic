@@ -96,14 +96,10 @@ button.glass { font: inherit; font-size: 16px; font-weight: 600; touch-action: m
 .round.big svg { width: 25px; height: 25px; }
 
 /* ---------- Viewer ---------- */
-#viewer {
-  position: fixed; inset: 0; z-index: 5;
-  background: var(--bg);
-  display: grid; place-items: center;
-  animation: fadein .18s ease-out;
-}
+#viewer { position: fixed; inset: 0; z-index: 5; touch-action: none; overflow: hidden; }
 #viewer[hidden] { display: none; }
-#viewerImg { max-width: 100%; max-height: 100%; object-fit: contain; }
+#viewerBg { position: absolute; inset: 0; background: var(--bg); }
+#viewerImg { position: absolute; left: 0; top: 0; max-width: none; transform-origin: 0 0; will-change: transform; }
 @keyframes fadein { from { opacity: 0; transform: scale(.96); } }
 
 /* ---------- Search ---------- */
@@ -167,6 +163,7 @@ button.glass { font: inherit; font-size: 16px; font-weight: 600; touch-action: m
 .col { display: grid; gap: 8px; }
 .seg { display: flex; gap: 6px; }
 .seg button { flex: 1; }
+.seg .grow { flex: 3; }
 .row { display: flex; align-items: center; gap: 10px; }
 .row + .row, .row + .log, .person + .row { margin-top: 10px; }
 .muted { color: #9a948a; margin: 0 0 10px; }
