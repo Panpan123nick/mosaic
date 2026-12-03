@@ -467,6 +467,7 @@
     bg.drawImage(image, (BW - iw * sc) / 2, (BH - ih * sc) / 2, iw * sc, ih * sc);
     bg.filter = 'contrast(1.12) saturate(1.1)';
     let nose = [C / 2, R * 0.4]; // cell where the must-include photos go
+    let faceCell = null;          // the face as an ellipse, in cells
     if (face) {
       // Head and shoulders: the frame is ~2.2 face-widths wide, face centre at 34% from the top,
       // shrunk and shifted to stay inside the photo so no hard photo edge shows.
@@ -476,6 +477,7 @@
       const s = BW / cw;
       bg.drawImage(image, -x0 * s, -y0 * s, iw * s, ih * s);
       nose = [(face.originX + face.width / 2 - x0) * s / S, (face.originY + face.height * 0.62 - y0) * s / S];
+      faceCell = { x: nose[0], y: (face.originY + face.height * 0.45 - y0) * s / S, rx: face.width * 0.62 * s / S, ry: face.height * 0.78 * s / S };
     } else {
       // No face found: fill the width (or ~62% of the height), a little above centre.
       const s = Math.max(BW / iw, 0.62 * BH / ih);
@@ -496,6 +498,17 @@
     sg.imageSmoothingQuality = 'high';
     sg.drawImage(half, 0, 0, C, R);
     const px = sg.getImageData(0, 0, C, R).data;
+    const weight = faceWeights(px, C, R, faceCell);
+    // The faint face overlay follows the same weights: clear on the features, faint elsewhere.
+    const mask = document.createElement('canvas');
+    mask.width = C; mask.height = R;
+    const mg = mask.getContext('2d'), md = mg.createImageData(C, R);
+    for (let k = 0; k < C * R; k++) md.data[k * 4 + 3] = Math.round(255 * weight[k] / W_MAX);
+    mg.putImageData(md, 0, 0);
+    bg.filter = 'none';
+    bg.globalCompositeOperation = 'destination-in';
+    bg.drawImage(mask, 0, 0, BW, BH);
+    bg.globalCompositeOperation = 'source-over';
 
     // Closest average colour, but never a photo used within the last WIN positions:
     // the colour wash fixes the rest, and no duplicates show up when zoomed in.
@@ -536,11 +549,43 @@
         mul.push(Math.round(255 * Math.min(1, t / a)));
         scr.push(Math.round(255 * (t > a ? 1 - (1 - t) / (1 - a) : 0)));
       }
-      grade[i] = { mul: `rgb(${mul})`, scr: `rgb(${scr})` };
+      grade[i] = { mul: `rgb(${mul})`, scr: `rgb(${scr})`, w: weight[k] };
     }
     faceCache = null;
     buildBridge(start, C, R);
     requestDraw();
+  }
+
+  // How strongly each cell takes on the face (1 = the Face strength setting, up to W_MAX).
+  // People recognise a face by its features, so the strength goes there: most on the eyes,
+  // brows, nose, mouth and jaw (where brightness changes fast), less on flat skin, least on
+  // background and clothes, whose tiles then keep more of their own colours and blend in.
+  const W_MAX = 1.3;
+  function faceWeights(px, C, R, fc) {
+    const lum = new Float32Array(C * R);
+    for (let k = 0; k < C * R; k++) lum[k] = 0.3 * px[k * 4] + 0.59 * px[k * 4 + 1] + 0.11 * px[k * 4 + 2];
+    const at = (a, x, y) => a[clamp(y, 0, R - 1) * C + clamp(x, 0, C - 1)];
+    const grad = new Float32Array(C * R), det = new Float32Array(C * R);
+    for (let y = 0; y < R; y++) for (let x = 0; x < C; x++)
+      grad[y * C + x] = Math.hypot(at(lum, x + 1, y) - at(lum, x - 1, y), at(lum, x, y + 1) - at(lum, x, y - 1));
+    // spread over the neighbours (a feature spans a few cells)
+    for (let y = 0; y < R; y++) for (let x = 0; x < C; x++) {
+      let sum = 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) sum += at(grad, x + dx, y + dy);
+      det[y * C + x] = sum / 9;
+    }
+    // the busiest 10% of the picture counts as full detail
+    const top = Float32Array.from(det).sort()[Math.floor(C * R * 0.9)] || 1;
+    const w = new Float32Array(C * R);
+    for (let y = 0; y < R; y++) for (let x = 0; x < C; x++) {
+      const k = y * C + x, d = Math.min(1, det[k] / top);
+      if (!fc) { w[k] = 0.7 + 0.4 * d; continue; } // no face found: detail only
+      const e = Math.hypot((x + 0.5 - fc.x) / fc.rx, (y + 0.5 - fc.y) / fc.ry);
+      let f = clamp((1.45 - e) / 0.55, 0, 1);
+      f = f * f * (3 - 2 * f); // 1 on the face, fading out around it
+      w[k] = 0.45 + 0.3 * d + f * (0.3 + 0.25 * d); // face: 0.75 flat skin – 1.3 features; elsewhere 0.45–0.75
+    }
+    return w;
   }
 
   // Copy a window of the face (around the nose) onto the bottom of the level before it:
@@ -678,19 +723,20 @@
     const fr0 = Math.max(r0, faceTop);
     for (const [op, key] of [['multiply', 'mul'], ['screen', 'scr']]) {
       c.globalCompositeOperation = op;
-      c.globalAlpha = g * gradeAmount() * alpha;
+      const base = g * gradeAmount() * alpha;
       for (let r = fr0; r <= r1; r++) {
         const y = (topInset + r * t) * k + ty;
         for (let col = c0; col <= c1; col++) {
           const gr = grade[r * cols + col];
           if (!gr) continue;
+          c.globalAlpha = Math.min(1, base * gr.w);
           c.fillStyle = gr[key];
           c.fillRect(col * t * k + tx, y, T - gap, T - gap);
         }
       }
     }
     c.globalCompositeOperation = 'source-over';
-    c.globalAlpha = g * overlayAmount() * alpha;
+    c.globalAlpha = Math.min(1, g * overlayAmount() * W_MAX * alpha); // the overlay carries its own weights
     c.drawImage(overlay, tx, (topInset + faceTop * t) * k + ty, cols * t * k, mosaicRows * t * k);
   }
 
@@ -1078,7 +1124,6 @@
   let openSeq = 0;
   async function openViewer(m) {
     if (view.k !== 1 && view.level !== maxLevel) return; // on the face you can tap while zoomed in
-    const onFace = !!target && ready && view.level === maxLevel;
     const { i } = cellAt(m);
     const p = photos[photoAt(view.level, i)];
     const cell = cellRect(i), seq = ++openSeq;
@@ -1099,20 +1144,18 @@
     const a = overRect(vs.cell);
     viewerImg.animate([{ transform: xf(a.x, a.y, a.s) }, { transform: xf(vs.fit.x, vs.fit.y, 1) }], { duration: 300, easing: EASE });
     viewerBg.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 250, easing: 'ease-out' });
-    if (onFace && seq === openSeq) resetForNext();
   }
 
-  // After the reveal, tapping a photo on the face opens it and quietly resets the library
-  // behind it: the face is gone, pinching snaps between 3/5/9/… across again, and the mic
-  // listens for the next person once the photo is closed (so no orange dot while it's open).
+  // Ready for the next person (the bottom-left button): the face is gone, the library is back
+  // to 5 across with pinching snapping between 3/5/9/… again, and the mic listens again.
   function resetForNext() {
     ++lookupSeq; // drop any lookup still running for the old name
     target = null; ready = false;
     link = null; fling = null;
     buildCells();
     view.level = START; view.k = 1; view.tx = 0; view.ty = minTy(START);
-    vs.cell = { x: 0, y: H * 2, w: 0, h: 0 }; // its tile is gone: closing slides the photo down
     wantListen = true;
+    startListening();
     syncPerson(); micState(); updateSubtitle(); requestDraw();
     log('reset: ready for the next person');
   }
@@ -1171,7 +1214,7 @@
     const h = d.hist, a = h[0], b = h[h.length - 1];
     const v = b[0] - a[0] > 0 ? (b[1] - a[1]) / (b[0] - a[0]) : 0;
     const cur = viewerImg.style.transform, bg = parseFloat(viewerBg.style.opacity || '1');
-    if (d.dy > 110 || (d.dy > 20 && v > 0.5)) { closeViewer(cur, bg); startListening(); return; }
+    if (d.dy > 110 || (d.dy > 20 && v > 0.5)) { closeViewer(cur, bg); return; }
     // not far enough: spring back
     const back = xf(vs.fit.x, vs.fit.y, 1);
     viewerImg.style.transform = back;
@@ -1193,7 +1236,7 @@
     const L = levels[view.level], t = L.t, k = view.k;
     const r0 = clamp(Math.floor((-view.ty / k - topInset) / t), 0, rowsOf(view.level) - 1);
     const r1 = clamp(Math.floor(((H - bottomInset - view.ty) / k - topInset) / t), 0, rowsOf(view.level) - 1);
-    const shift = ready ? 0 : wantListen ? 1 : 2;
+    const shift = ready ? 0 : micRunning() ? 1 : 2;
     const day = (i) => { const d = new Date(); d.setHours(12, 0, 0, 0); d.setDate(d.getDate() - shift - daysAgo[i]); return d; };
     const a = day(Math.min(N - 1, r0 * L.cols)), b = day(Math.min(N - 1, r1 * L.cols + L.cols - 1));
     const md = (d) => MONTHS[d.getMonth()] + ' ' + d.getDate();
@@ -1291,7 +1334,91 @@
       best = pick(await wikiSearch(fixed), fixed);
     }
     if (!best) return null;
-    return { name: baseTitle(best.title), desc: best.description || '', src: best.thumbnail.source };
+    return { name: baseTitle(best.title), title: best.title, desc: best.description || '', src: best.thumbnail.source };
+  }
+
+  // ---------- Black-and-white photos ----------
+  // How much real colour the head-and-shoulders part of a photo has. A black-and-white
+  // photo, even a brown (sepia) or blue-tinted one, has one colour per brightness level; a
+  // colour photo has different colours at the same brightness (skin, clothes, background).
+  // So: group pixels by brightness and measure how far they stray from their group's
+  // average colour (0 = black and white). These make a grey face, so another photo is used.
+  const GREY = 9; // black and white 0, sepia ~4, colour photos 15+
+  function colourfulness(image, face) {
+    const iw = image.naturalWidth || image.width, ih = image.naturalHeight || image.height;
+    let sx = 0, sy = 0, sw = iw, sh = ih;
+    if (face) {
+      sw = Math.min(iw, face.width * 2.2); sh = Math.min(ih, sw * 1.2);
+      sx = clamp(face.originX + face.width / 2 - sw / 2, 0, iw - sw);
+      sy = clamp(face.originY + face.height / 2 - sh * 0.34, 0, ih - sh);
+    }
+    const c = document.createElement('canvas');
+    c.width = c.height = 48;
+    const g = c.getContext('2d', { willReadFrequently: true });
+    g.drawImage(image, sx, sy, sw, sh, 0, 0, 48, 48);
+    const d = g.getImageData(0, 0, 48, 48).data, n = d.length / 4;
+    // colour without brightness: red–green and yellow–blue
+    const rg = new Float64Array(n), yb = new Float64Array(n), bin = new Uint8Array(n);
+    const mean = new Float64Array(16 * 3); // rg, yb, count per brightness level
+    for (let i = 0, j = 0; i < d.length; i += 4, j++) {
+      rg[j] = d[i] - d[i + 1]; yb[j] = (d[i] + d[i + 1]) / 2 - d[i + 2];
+      bin[j] = Math.min(15, (0.3 * d[i] + 0.59 * d[i + 1] + 0.11 * d[i + 2]) >> 4);
+      const k = bin[j] * 3; mean[k] += rg[j]; mean[k + 1] += yb[j]; mean[k + 2]++;
+    }
+    for (let k = 0; k < 48; k += 3) if (mean[k + 2]) { mean[k] /= mean[k + 2]; mean[k + 1] /= mean[k + 2]; }
+    let sum = 0;
+    for (let j = 0; j < n; j++) { const k = bin[j] * 3; sum += Math.abs(rg[j] - mean[k]) + Math.abs(yb[j] - mean[k + 1]); }
+    return sum / n;
+  }
+  // Other photos of them, best guesses first: from their Wikipedia page, then a search of
+  // Wikimedia Commons. Only files named after them, no logos, posters or signatures.
+  async function otherPhotos(title) {
+    const info = '&prop=imageinfo&iiprop=url|size|mime&iiurlwidth=800';
+    const page = 'https://en.wikipedia.org/w/api.php?action=query&format=json&origin=*&redirects=1' +
+      '&generator=images&gimlimit=80&titles=' + encodeURIComponent(title) + info;
+    const commons = 'https://commons.wikimedia.org/w/api.php?action=query&format=json&origin=*' +
+      '&generator=search&gsrnamespace=6&gsrlimit=30&gsrsearch=' + encodeURIComponent('"' + baseTitle(title) + '" filetype:bitmap') + info;
+    const [a, b] = await Promise.all([page, commons].map((u) => fetch(u).then((r) => r.json()).catch(() => ({}))));
+    const fromPage = rankPhotos(title, a), seen = new Set(fromPage.map((x) => x.src));
+    // best name match first; on a tie the Wikipedia page's own photos go first (stable sort)
+    return fromPage.concat(rankPhotos(title, b).filter((x) => !seen.has(x.src))).sort((x, y) => y.score - x.score);
+  }
+  function rankPhotos(title, j) {
+    const names = squash(baseTitle(title)), parts = norm(baseTitle(title)).split(/\s+/).filter((w) => w.length > 2);
+    const out = [];
+    for (const p of Object.values((j.query || {}).pages || {})) {
+      const ii = (p.imageinfo || [])[0], file = norm(p.title || '');
+      if (!ii || ii.mime !== 'image/jpeg' || ii.width < 400 || ii.height < 400 || !ii.thumburl) continue;
+      if (/logo|signature|autograph|flag|icon|map|poster|cover|album|award|trophy|stamp|grave|plaque|statue|star on|walk of fame|building|house|car\b|wax|museum|mural|graffiti|painting|drawing|cartoon/.test(file)) continue;
+      if (/\b(and|und|with|y|et|meets)\b|&/.test(file.replace(/^file:/, ''))) continue; // usually them with someone else
+      const hits = parts.filter((w) => file.includes(w)).length;
+      if (!hits && !squash(file).includes(names)) continue;
+      out.push({ src: ii.thumburl, score: hits + (squash(file).includes(names) ? 2 : 0) });
+    }
+    return out;
+  }
+  // First colour photo of them with a clear face, or null. Small copies of up to 24 photos
+  // are checked for colour first (all at once, quick), then only colour ones are looked at
+  // properly, since older stars often have mostly black-and-white photos.
+  async function colourPhoto(title, seq) {
+    let list = [];
+    try { list = await otherPhotos(title); } catch (_) { return null; }
+    const small = (src) => src.replace(/\/\d+px-([^/]+)$/, '/250px-$1');
+    const colour = await Promise.all(list.slice(0, 24).map((c) =>
+      loadImg(small(c.src), true).then((im) => colourfulness(im, null) >= GREY, () => true)));
+    list = list.slice(0, 24).filter((_, i) => colour[i]);
+    for (const c of list.slice(0, 6)) {
+      if (seq !== lookupSeq) return null;
+      try {
+        const image = await loadImg(c.src, true);
+        if (image.naturalWidth > image.naturalHeight * 1.1) continue; // portraits are upright; wide ones are often scenes or statues
+        const [face, next] = await findFaces(image);
+        if (!face || face.width < 0.15 * image.naturalWidth) continue; // no face, or a small one in a scene
+        if (next && next.width > 0.6 * face.width) continue; // someone else is just as big: could be them
+        if (colourfulness(image, face) >= GREY) return { src: c.src, image, face };
+      } catch (_) {}
+    }
+    return null;
   }
 
   async function useName(q, strict) {
@@ -1308,10 +1435,15 @@
   }
 
   async function setTarget(person, seq) {
-    const image = await loadImg(person.src, true);
-    const face = await findFace(image);
+    let src = person.src, image = await loadImg(src, true), face = await findFace(image);
     if (seq !== lookupSeq) return;
-    target = { ...person, image, face };
+    if (person.title && colourfulness(image, face) < GREY) { // a black-and-white photo
+      const alt = await colourPhoto(person.title, seq);
+      if (seq !== lookupSeq) return;
+      if (alt) ({ src, image, face } = alt);
+      log(person.name + ': photo was black and white, ' + (alt ? 'found a colour one' : 'no colour one found'));
+    }
+    target = { ...person, src, image, face };
     ready = false; updateSubtitle();
     buildMosaic(image, face);
     ready = true; updateSubtitle();
@@ -1337,19 +1469,20 @@
     })().catch((err) => { log('face finder failed to load: ' + err.message); detectorP = null; return null; });
     return detectorP;
   }
-  // Largest face in the photo, or null.
-  async function findFace(image) {
+  // Faces in the photo, largest first.
+  async function findFaces(image) {
     try {
       const d = await detector();
-      if (!d) return null;
+      if (!d) return [];
       const faces = d.detect(image).detections.map((x) => x.boundingBox);
-      faces.sort((a, b) => b.width * b.height - a.width * a.height);
-      return faces[0] || null;
+      return faces.sort((a, b) => b.width * b.height - a.width * a.height);
     } catch (err) {
       log('face finder error: ' + err.message);
-      return null;
+      return [];
     }
   }
+  // Largest face in the photo, or null.
+  const findFace = async (image) => (await findFaces(image))[0] || null;
 
   // Name candidates in a phrase: runs of capitalised words (dictation capitalises names),
   // or the whole phrase when it is short ("mark wahlberg").
@@ -1384,18 +1517,36 @@
   }
 
   // ---------- Listening ----------
+  // iPhone ends speech recognition on its own (after silence, a call, another app using the
+  // mic…), so it is restarted whenever it stops. A restart can fail; then it retries with
+  // growing gaps, and any touch on the screen restarts it straight away (some restarts are
+  // only allowed right after a touch). The date tell shows the real state: 2 days ago = mic
+  // not running, so a quick touch brings it back.
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   let rec = null, listening = false, wantListen = true, restartTimer = 0, lastInterim = '', interimTimer = 0;
+  let everStarted = false, failures = 0, lastAttempt = 0, lastEnd = 0, lastHeard = 0, startedAt = 0;
 
   function startListening() {
     if (!SR || listening || !wantListen) return;
+    if (rec && performance.now() - lastAttempt < 1500) return; // a start is already on its way
+    clearTimeout(restartTimer);
+    lastAttempt = performance.now();
+    if (rec) { const old = rec; rec = null; try { old.abort(); } catch (_) {} }
     try {
-      rec = new SR();
-      rec.lang = 'en-US';
-      rec.continuous = true;
-      rec.interimResults = true;
-      rec.onstart = () => { listening = true; micState(); updateSubtitle(); };
-      rec.onresult = (e) => {
+      const r = new SR();
+      rec = r;
+      r.lang = 'en-US';
+      r.continuous = true;
+      r.interimResults = true;
+      r.onstart = () => {
+        if (r !== rec) return;
+        listening = true; everStarted = true; startedAt = lastHeard = performance.now();
+        micState(); updateSubtitle();
+      };
+      r.onsoundstart = r.onspeechstart = () => { lastHeard = performance.now(); };
+      r.onresult = (e) => {
+        if (r !== rec) return;
+        lastHeard = performance.now();
         for (let i = e.resultIndex; i < e.results.length; i++) {
           const res = e.results[i], text = res[0].transcript.trim();
           if (!text) continue;
@@ -1408,26 +1559,55 @@
           }
         }
       };
-      rec.onerror = (e) => {
-        log('mic error: ' + e.error);
-        if (e.error === 'not-allowed' || e.error === 'service-not-allowed') wantListen = false;
+      r.onerror = (e) => {
+        if (r !== rec) return;
+        if (e.error !== 'no-speech' && e.error !== 'aborted') log('mic error: ' + e.error);
+        // Refused before it ever ran = no permission: stop trying. Refused later = iPhone wants
+        // a fresh touch; keep wanting to listen so the next touch starts it.
+        if ((e.error === 'not-allowed' || e.error === 'service-not-allowed') && !everStarted) wantListen = false;
         micState();
       };
-      rec.onend = () => {
-        listening = false; micState(); updateSubtitle();
-        clearTimeout(restartTimer);
-        if (wantListen) restartTimer = setTimeout(startListening, 300);
+      r.onend = () => {
+        if (r !== rec) return;
+        if (listening && performance.now() - startedAt > 1000) failures = 0; // it really ran
+        rec = null; listening = false; lastEnd = performance.now();
+        micState(); updateSubtitle();
+        scheduleRestart();
       };
-      rec.start();
+      r.start();
     } catch (err) {
+      rec = null;
       log('mic start failed: ' + err.message);
+      scheduleRestart();
     }
+  }
+  // It ran for a while (a normal stop): restart at once. It failed to start or died straight
+  // away: wait longer each time, up to 10 s.
+  function scheduleRestart() {
+    clearTimeout(restartTimer);
+    if (!wantListen) return;
+    failures++;
+    const wait = failures === 1 ? 300 : Math.min(10000, 500 * 2 ** (failures - 2));
+    restartTimer = setTimeout(startListening, wait);
   }
   function stopListening() {
     wantListen = false;
     clearTimeout(restartTimer);
-    try { rec && rec.stop(); } catch (_) {}
+    const r = rec;
+    rec = null; listening = false;
+    try { r && r.stop(); } catch (_) {}
   }
+  // Recognition can go quiet without ending. If it hasn't heard a sound for two minutes,
+  // start it afresh.
+  setInterval(() => {
+    if (listening && rec && performance.now() - lastHeard > 120000) {
+      log('mic restarted (quiet too long)');
+      lastHeard = performance.now();
+      try { rec.abort(); } catch (_) {}
+    }
+  }, 10000);
+  // Counts as listening through the short gap of a normal restart, so the tell doesn't flicker.
+  const micRunning = () => listening || (wantListen && performance.now() - lastEnd < 2500 && failures <= 1);
 
   // ---------- Wake lock ----------
   let wakeLock = null;
@@ -1443,6 +1623,10 @@
   });
   // Any touch: keep the screen on and (re)start the mic. iPhone needs a tap to allow both.
   function wake() { keepAwake(); startListening(); }
+  // A finger lifting is what iPhone counts as a tap, so restart there too, anywhere on screen.
+  ['pointerup', 'touchend'].forEach((t) => document.addEventListener(t, () => {
+    if (wantListen && !listening) wake();
+  }, true));
 
   // ---------- Buttons: they all respond, like Photos ----------
   // Liquid-glass press on every glass button
@@ -1482,10 +1666,11 @@
   document.addEventListener('pointerdown', (e) => {
     if (!filterMenu.hidden && !e.target.closest('#filterMenu, #filterBtn')) filterMenu.hidden = true;
   }, true);
-  // Bottom-left button: a bounce
+  // Bottom-left button: a bounce, and (performer) reset for the next person
   $('#collBtn').addEventListener('click', (e) => {
     const el = e.currentTarget;
     el.classList.remove('bounce'); void el.offsetWidth; el.classList.add('bounce');
+    if (target || !wantListen) resetForNext();
   });
 
   // ---------- Search (backup input) ----------
@@ -1753,5 +1938,5 @@
     const z = morphAt();
     return z ? { cur: at(view), other: at(otherView()) } : { cur: at(view) };
   }
-  window.mosaic = { bridge: () => bridge && { level: bridge.level, dr: bridge.dr, dc: bridge.dc, start: bridge.start, size: bridge.photo.size }, similarity, viewing: () => viewing, probe, stats, settings, buildCells, measure, useName, findPerson, candidates, view, levels: () => levels, settle, morphAt: () => morphAt(), link: () => link, library: () => photos.map((p) => ({ id: p.id, kind: p.kind, hash: p.hash, grid: p.grid, avg: p.avg })), copies: () => copiesRemoved, scan: scanPhoto };
+  window.mosaic = { bridge: () => bridge && { level: bridge.level, dr: bridge.dr, dc: bridge.dc, start: bridge.start, size: bridge.photo.size }, similarity, viewing: () => viewing, probe, stats, settings, buildCells, measure, useName, findPerson, candidates, view, levels: () => levels, settle, morphAt: () => morphAt(), link: () => link, colourfulness, otherPhotos, faces: findFaces, target: () => target && { name: target.name, src: target.src }, library: () => photos.map((p) => ({ id: p.id, kind: p.kind, hash: p.hash, grid: p.grid, avg: p.avg })), copies: () => copiesRemoved, scan: scanPhoto };
 })();
