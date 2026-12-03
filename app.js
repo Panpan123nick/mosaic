@@ -1078,6 +1078,7 @@
   let openSeq = 0;
   async function openViewer(m) {
     if (view.k !== 1 && view.level !== maxLevel) return; // on the face you can tap while zoomed in
+    const onFace = !!target && ready && view.level === maxLevel;
     const { i } = cellAt(m);
     const p = photos[photoAt(view.level, i)];
     const cell = cellRect(i), seq = ++openSeq;
@@ -1098,6 +1099,22 @@
     const a = overRect(vs.cell);
     viewerImg.animate([{ transform: xf(a.x, a.y, a.s) }, { transform: xf(vs.fit.x, vs.fit.y, 1) }], { duration: 300, easing: EASE });
     viewerBg.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 250, easing: 'ease-out' });
+    if (onFace && seq === openSeq) resetForNext();
+  }
+
+  // After the reveal, tapping a photo on the face opens it and quietly resets the library
+  // behind it: the face is gone, pinching snaps between 3/5/9/… across again, and the mic
+  // listens for the next person once the photo is closed (so no orange dot while it's open).
+  function resetForNext() {
+    ++lookupSeq; // drop any lookup still running for the old name
+    target = null; ready = false;
+    link = null; fling = null;
+    buildCells();
+    view.level = START; view.k = 1; view.tx = 0; view.ty = minTy(START);
+    vs.cell = { x: 0, y: H * 2, w: 0, h: 0 }; // its tile is gone: closing slides the photo down
+    wantListen = true;
+    syncPerson(); micState(); updateSubtitle(); requestDraw();
+    log('reset: ready for the next person');
   }
 
   function closeViewer(fromT, fromBg) {
@@ -1154,7 +1171,7 @@
     const h = d.hist, a = h[0], b = h[h.length - 1];
     const v = b[0] - a[0] > 0 ? (b[1] - a[1]) / (b[0] - a[0]) : 0;
     const cur = viewerImg.style.transform, bg = parseFloat(viewerBg.style.opacity || '1');
-    if (d.dy > 110 || (d.dy > 20 && v > 0.5)) { closeViewer(cur, bg); return; }
+    if (d.dy > 110 || (d.dy > 20 && v > 0.5)) { closeViewer(cur, bg); startListening(); return; }
     // not far enough: spring back
     const back = xf(vs.fit.x, vs.fit.y, 1);
     viewerImg.style.transform = back;

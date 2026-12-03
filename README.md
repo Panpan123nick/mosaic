@@ -38,7 +38,7 @@ Settings → Pages → deploy from `main`, root. Then on the iPhone open
 - **Ready signal = the last date under "Library"** (scrolled to the bottom, the newest photos):
   today = face ready; yesterday = listening, no name yet; 2 days ago = mic off, no name.
 - When it catches a name it builds the face and switches the mic off, so the orange dot is
-  gone before you lift the phone. To listen again: settings → Start listening, or close and
+  gone before you lift the phone. To listen again: tap a photo on the face, settings → Start listening, or close and
   reopen the app.
 - Press and hold **Library**: the date line shows the name it heard. Keep holding 2 s: settings.
 - Backup: tap the search button, type the name, press Search.
@@ -48,6 +48,10 @@ Settings → Pages → deploy from `main`, root. Then on the iPhone open
   magnify it: the same photos just get bigger (up to normal-grid size), nothing swaps.
 - Tap a photo to open it (grows from its thumbnail); swipe down to close it. On the face,
   tap the tip of the nose to open your must-include photo.
+- **Next person:** tap any photo on the finished face. It opens as usual, and behind it the
+  face is gone and the library is back to normal (5 across, pinching snaps between 3/5/9/…
+  again). Swipe the photo closed and the mic starts listening for the next name; the date
+  tell shows yesterday. Taps before the face is reached (e.g. at 5 across) don't reset.
 - Press and hold an open photo: remove it from the app (for photos that are too easy to
   spot). Your real camera roll isn't touched.
 - Names: typos are corrected ("Zendya" → Zendaya), and when several people share a name it
