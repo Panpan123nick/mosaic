@@ -22,6 +22,9 @@ Settings → Pages → deploy from `main`, root. Then on the iPhone open
 2. **Add photos**: drag-select a batch (200–300 works; the iPhone picker struggles with more).
    Repeat as many times as you like. Each batch is compared with what's already kept, and the
    1,000 most varied of everything you've added stay (look-alikes like bursts are skipped).
+   Sending the same photo twice is harmless: repeats (also re-saved or shrunk copies) are
+   skipped when you add them, and any already saved are removed when the app opens. A
+   must-include photo wins over an ordinary copy of it.
    A full library takes roughly 200 MB on the phone.
    - **Add must-include photos** (up to 12), e.g. you with a friend who'll be watching.
      They sit at the tip of the nose in the face.

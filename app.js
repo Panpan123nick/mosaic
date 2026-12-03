@@ -125,7 +125,7 @@
   }
 
   // Colour signature of a square region of a picture: average colour, how busy it is
-  // (0 = flat, 1 = very busy) and its look-alike hash.
+  // (0 = flat, 1 = very busy), its look-alike hash and a 12×12 brightness grid (for spotting copies).
   function signature(src, sx, sy, sw, sh) {
     const c = document.createElement('canvas');
     c.width = c.height = 12;
@@ -133,14 +133,16 @@
     g.drawImage(src, sx, sy, sw, sh, 0, 0, 12, 12);
     const d = g.getImageData(0, 0, 12, 12).data;
     let r = 0, gg = 0, b = 0, l2 = 0;
+    const grid = new Uint8Array(144);
     for (let i = 0; i < d.length; i += 4) {
       r += d[i]; gg += d[i + 1]; b += d[i + 2];
       const l = 0.3 * d[i] + 0.59 * d[i + 1] + 0.11 * d[i + 2];
       l2 += l * l;
+      grid[i >> 2] = l;
     }
     const n = d.length / 4;
     const avg = [r / n, gg / n, b / n], lum = 0.3 * avg[0] + 0.59 * avg[1] + 0.11 * avg[2];
-    return { avg, hash: dHash(src, sx, sy, sw, sh), busy: clamp(Math.sqrt(Math.max(0, l2 / n - lum * lum)) / 70, 0, 1) };
+    return { avg, grid, hash: dHash(src, sx, sy, sw, sh), busy: clamp(Math.sqrt(Math.max(0, l2 / n - lum * lum)) / 70, 0, 1) };
   }
 
   // Quick look at one photo file, without keeping it.
@@ -262,6 +264,29 @@
     return list;
   }
 
+  // Copies of one photo (sent twice, or re-saved) have the same colour and nearly the same
+  // brightness grid. The look-alike hash is too jumpy for this: a photo read straight from
+  // the picker and the same photo read back from storage can differ by 10+ bits.
+  const sameColour = (a, b, limit = 24) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]) < limit;
+  function gridDiff(a, b) {
+    let s = 0;
+    for (let i = 0; i < 144; i++) s += Math.abs(a[i] - b[i]);
+    return s / 144;
+  }
+  const COPY_DIFF = 4; // average brightness difference (0-255): copies measure ~1, different photos 25+
+  const isCopy = (a, b) => sameColour(a.avg, b.avg, 18) && gridDiff(a.grid, b.grid) < COPY_DIFF;
+  let copiesRemoved = 0;
+
+  // Which saved photos are extra copies: must-include beats the joke photo beats the rest,
+  // then the one added first stays.
+  function findCopies(list) {
+    const rank = { pinned: 0, joke: 1, auto: 2 };
+    const order = list.filter((p) => p.id !== undefined).sort((a, b) => (rank[a.kind] ?? 2) - (rank[b.kind] ?? 2) || a.id - b.id);
+    const keep = [], drop = [];
+    for (const p of order) (keep.some((q) => isCopy(p, q)) ? drop : keep).push(p);
+    return drop;
+  }
+
   async function loadLibrary() {
     let recs = [];
     try { recs = await dbAll(); } catch (_) {}
@@ -303,7 +328,12 @@
       p.mini = null;
     });
     // Look-alike photos share a group; spacing rules treat a group as one photo.
-    photos.forEach((p) => { const sig = signature(atlas, p.ax, p.ay, ATLAS, ATLAS); p.hash = sig.hash; p.busy = sig.busy; });
+    photos.forEach((p) => { const sig = signature(atlas, p.ax, p.ay, ATLAS, ATLAS); p.hash = sig.hash; p.grid = sig.grid; p.busy = sig.busy; });
+    // The same photo added twice is kept once; drop the extra copies and load again.
+    const copies = findCopies(photos);
+    let deleted = 0;
+    for (const p of copies) await dbDel(p.id).then(() => deleted++, () => {});
+    if (deleted) { copiesRemoved += deleted; return loadLibrary(); }
     const hashes = photos.map((p) => p.hash);
     const root = photos.map((_, i) => i);
     const find = (i) => (root[i] === i ? i : (root[i] = find(root[i])));
@@ -1516,7 +1546,10 @@
       } catch (err) { prog.textContent = 'Skipped one: ' + err.message; }
     }
     prog.textContent = `Saved ${done} photo${done === 1 ? '' : 's'}.`;
+    const before = copiesRemoved;
     await reloadAll();
+    const gone = copiesRemoved - before;
+    if (gone) prog.textContent += ` Removed ${gone} repeat${gone === 1 ? '' : 's'}.`;
   }
 
   // Add photos in batches: each batch is compared with the photos already kept, and the
@@ -1531,9 +1564,11 @@
     if (!scans.length) { prog.textContent = 'No photos could be read.'; return; }
     const kept = photos.filter((p) => p.kind === 'auto' && p.id !== undefined)
       .map((p) => ({ id: p.id, avg: p.avg, hash: p.hash, busy: p.busy }));
-    // Photos already in the library (or look-alikes of them) are skipped, not re-added.
-    const sameColour = (a, b) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]) < 24;
-    const fresh = scans.filter((x) => !photos.some((p) => p.id !== undefined && lookAlike(p.hash, x.hash, 12) && sameColour(p.avg, x.avg)));
+    // Photos already in the library (or look-alikes of them), and the same photo picked
+    // twice in this batch, are skipped, not re-added.
+    const inLibrary = (x) => photos.some((p) => p.id !== undefined && (isCopy(p, x) || (lookAlike(p.hash, x.hash, 12) && sameColour(p.avg, x.avg))));
+    const fresh = [];
+    for (const x of scans) if (!inLibrary(x) && !fresh.some((y) => isCopy(x, y))) fresh.push(x);
     const already = scans.length - fresh.length;
     scans.length = 0; scans.push(...fresh);
     const all = kept.concat(scans);
@@ -1545,9 +1580,11 @@
     const total = scans.length + already;
     saveSettings();
     prog.textContent = `Saving ${add.length} new photos…`;
+    const before = copiesRemoved;
     await addBlobs(add.map((f) => () => f), 'auto');
-    prog.textContent = `Done: ${add.length} of these ${total} made the cut` +
-      (already ? ` (${already} were already in).` : '.') + ' Add another batch any time.';
+    const repeats = already + copiesRemoved - before;
+    prog.textContent = `Done: ${add.length - (copiesRemoved - before)} of these ${total} made the cut` +
+      (repeats ? ` (${repeats} ${repeats === 1 ? 'was a repeat' : 'were repeats'}, skipped).` : '.') + ' Add another batch any time.';
   }
 
 
@@ -1563,12 +1600,27 @@
     e.target.value = '';
     if (files.length) choosePhotos(files);
   });
-  $('#pinPhotos').addEventListener('change', (e) => {
-    const files = [...e.target.files];
+  $('#pinPhotos').addEventListener('change', async (e) => {
+    const all = [...e.target.files];
     e.target.value = '';
+    const prog = $('#libProgress');
+    // Skip photos that are already must-include, and the same photo picked twice.
+    const seen = photos.filter((p) => p.kind === 'pinned' && p.id !== undefined);
+    const files = [];
+    for (const f of all) {
+      let s;
+      try { s = await scanPhoto(f); } catch (_) { files.push(f); continue; }
+      if (seen.some((q) => isCopy(q, s) || (lookAlike(q.hash, s.hash, 12) && sameColour(q.avg, s.avg)))) continue;
+      seen.push(s); files.push(f);
+    }
+    const repeats = all.length - files.length;
+    const note = repeats ? ` Skipped ${repeats} already in.` : '';
     const room = MAX_PINNED - pinned.length;
-    if (files.length > room) $('#libProgress').textContent = `Only ${MAX_PINNED} must-include photos fit; using the first ${Math.max(0, room)}.`;
-    if (room > 0) addBlobs(files.slice(0, room).map((f) => () => f), 'pinned');
+    if (!files.length) { prog.textContent = `Nothing new: ${repeats === 1 ? 'that one was' : 'those were all'} already in.`; return; }
+    if (room <= 0) { prog.textContent = `All ${MAX_PINNED} must-include spots are used.${note}`; return; }
+    await addBlobs(files.slice(0, room).map((f) => () => f), 'pinned');
+    if (files.length > room) prog.textContent += ` Only ${MAX_PINNED} fit; used the first ${room}.`;
+    prog.textContent += note;
   });
   $('#clearPinned').addEventListener('click', async () => {
     for (const p of photos) if (p.kind === 'pinned' && p.id !== undefined) await dbDel(p.id);
@@ -1684,5 +1736,5 @@
     const z = morphAt();
     return z ? { cur: at(view), other: at(otherView()) } : { cur: at(view) };
   }
-  window.mosaic = { bridge: () => bridge && { level: bridge.level, dr: bridge.dr, dc: bridge.dc, start: bridge.start, size: bridge.photo.size }, similarity, viewing: () => viewing, probe, stats, settings, buildCells, measure, useName, findPerson, candidates, view, levels: () => levels, settle, morphAt: () => morphAt(), link: () => link };
+  window.mosaic = { bridge: () => bridge && { level: bridge.level, dr: bridge.dr, dc: bridge.dc, start: bridge.start, size: bridge.photo.size }, similarity, viewing: () => viewing, probe, stats, settings, buildCells, measure, useName, findPerson, candidates, view, levels: () => levels, settle, morphAt: () => morphAt(), link: () => link, library: () => photos.map((p) => ({ id: p.id, kind: p.kind, hash: p.hash, grid: p.grid, avg: p.avg })), copies: () => copiesRemoved, scan: scanPhoto };
 })();
